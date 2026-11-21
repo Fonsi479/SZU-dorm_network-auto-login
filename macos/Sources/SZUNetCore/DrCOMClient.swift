@@ -77,6 +77,7 @@ public final class DrCOMClient {
                 loginURL, query: query, headers: endpoints.headers(),
                 timeout: timeout, sourceIP: sourceIP
             )
+            logger.info("宿舍区 Dr.COM 登录 HTTP 状态码=\(response.statusCode)")
             arguments["http_status"] = response.statusCode
             arguments["text"] = response.bodyText
         } catch is CancellationError {
