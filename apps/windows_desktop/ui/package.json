@@ -1,0 +1,12 @@
+{
+  "name": "szunet-windows-ui",
+  "private": true,
+  "version": "2.0.0",
+  "scripts": {
+    "build": "tsc --project tsconfig.json && node build.mjs",
+    "check": "tsc --project tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

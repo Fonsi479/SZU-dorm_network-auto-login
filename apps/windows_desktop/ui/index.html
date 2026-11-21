@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SZUNET 校园网</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 28 28"><path d="M4 20v-6l10-6 10 6v6M9 20v-5l5-3 5 3v5M14 16v4"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.4"/><rect x="14" y="3" width="7" height="7" rx="1.4"/><rect x="3" y="14" width="7" height="7" rx="1.4"/><rect x="14" y="14" width="7" height="7" rx="1.4"/></symbol>
+    <symbol id="i-log" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M5.4 8.5a7.5 7.5 0 0 1 12.4-3L20 8M4 16l2.2 2.5a7.5 7.5 0 0 0 12.4-3"/></symbol>
+    <symbol id="i-dorm" viewBox="0 0 24 24"><path d="M3 21h18M5 21V4h12v17m0-13h3v13M8 8h1m3 0h1m-5 4h1m3 0h1m-4 9v-5h4v5"/></symbol>
+    <symbol id="i-teaching" viewBox="0 0 24 24"><path d="M2 9 12 4l10 5-10 5L2 9Zm4 2v6c4 3 8 3 12 0v-6m3-1v7"/></symbol>
+    <symbol id="i-login" viewBox="0 0 24 24"><path d="M13 4h6v16h-6m-9-8h11m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10M7 5.5a8 8 0 1 0 10 0"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/></symbol>
+  </svg>
+
+  <header class="topbar">
+    <div class="brand" aria-label="SZUNET 校园网"><span class="brand-mark"><svg aria-hidden="true"><use href="#i-brand"/></svg></span><strong>SZUNET</strong><span class="brand-cn">校园网</span></div>
+    <nav class="tabs" role="tablist" aria-label="页面">
+      <button type="button" role="tab" id="tab-overview" aria-controls="overview" aria-selected="true"><svg aria-hidden="true"><use href="#i-grid"/></svg>概览</button>
+      <button type="button" role="tab" id="tab-diagnostics" aria-controls="diagnostics" aria-selected="false" tabindex="-1"><svg aria-hidden="true"><use href="#i-log"/></svg>诊断与日志</button>
+    </nav>
+  </header>
+
+  <main>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <div id="connection-error" role="alert" hidden></div>
+    <section id="overview" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+      <div class="page-head"><h1>网络概览</h1><div class="refresh-group"><span id="updated">尚未更新</span><button type="button" id="refresh" class="secondary" disabled><svg aria-hidden="true"><use href="#i-refresh"/></svg>刷新状态</button></div></div>
+      <section class="summary" aria-label="网络状态">
+        <svg class="network-art" viewBox="0 0 220 130" preserveAspectRatio="xMaxYMid meet" aria-hidden="true">
+          <g class="route"><path d="m18 94 64-37 59 34 71-41M65 15l76 44 71-42M82 57V28m59 63V59m35 12v39l36 20M47 77V62L3 37"/></g>
+          <g class="nodes"><circle cx="82" cy="57" r="4"/><circle cx="141" cy="91" r="4"/><circle cx="141" cy="59" r="4"/><circle cx="176" cy="71" r="4"/><circle cx="47" cy="77" r="3"/></g>
+        </svg>
+        <div class="summary-content"><div class="eyebrow">当前网络</div><h2 id="network">正在读取状态…</h2>
+          <div class="recovery"><span class="status-dot"></span><span id="recovery">等待读取自动恢复状态</span></div>
+          <div class="actions"><button type="button" class="primary" id="login" disabled><svg aria-hidden="true"><use href="#i-login"/></svg>立即登录</button><button type="button" class="summary-button" id="logout" disabled>退出账号</button><button type="button" class="summary-button" id="pause" disabled>暂停自动恢复</button></div>
+        </div>
+      </section>
+      <h2 class="section-title">校区账号</h2>
+      <div id="providers" class="providers"></div>
+      <div class="startup-row"><span class="setting-name"><svg aria-hidden="true"><use href="#i-power"/></svg>开机自启</span><button type="button" id="startup" class="switch" role="switch" aria-label="开机自启" aria-checked="false" disabled><span class="switch-label">读取中</span><span class="track" aria-hidden="true"></span></button></div>
+    </section>
+
+    <section id="diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" tabindex="0" hidden>
+      <div class="page-head"><h1>诊断与日志</h1></div>
+      <div class="tools"><button type="button" id="report" class="accent" disabled>生成诊断报告</button><button type="button" id="open-config" class="secondary" disabled>打开配置</button><button type="button" id="open-log" class="secondary" disabled>打开日志</button><button type="button" id="reset-pause" class="secondary" disabled>重置暂停</button></div>
+      <div class="log-panel"><div class="log-head"><span class="setting-name"><svg aria-hidden="true"><use href="#i-log"/></svg>脱敏运行输出</span></div><pre id="logs" aria-label="脱敏运行输出" tabindex="0">正在读取运行记录…</pre></div>
+      <div class="credential"><svg aria-hidden="true"><use href="#i-lock"/></svg><span id="credential">正在读取凭据存储状态…</span></div>
+    </section>
+  </main>
+  <footer><span>Windows</span><span id="version"></span></footer>
+
+  <template id="provider-card">
+    <section class="provider">
+      <div class="provider-head"><span class="provider-icon"><svg aria-hidden="true"><use/></svg></span><h3></h3><button type="button" class="switch provider-switch" role="switch" aria-checked="false" disabled><span class="switch-label">读取中</span><span class="track" aria-hidden="true"></span></button></div>
+      <dl><div><dt>账号</dt><dd class="account-value">—</dd></div><div><dt>认证状态</dt><dd class="session-value">—</dd></div><div class="devices-row"><dt>在线设备</dt><dd class="devices-value">—</dd></div></dl>
+      <div class="card-actions"><button class="text-button account-button" type="button" disabled>设置账号</button><span aria-hidden="true"></span><button class="text-button password-button" type="button" disabled>设置密码</button></div>
+    </section>
+  </template>
+
+  <dialog id="editor" aria-labelledby="dialog-title" aria-describedby="dialog-description">
+    <form id="editor-form">
+      <h2 id="dialog-title"></h2><p id="dialog-description"></p>
+      <div id="account-field" hidden><label for="account-input">新账号</label><input id="account-input" type="text" autocomplete="off" spellcheck="false"></div>
+      <div id="password-fields" hidden><label for="password-input">新密码</label><input id="password-input" type="password" autocomplete="new-password"><label for="password-repeat">确认新密码</label><input id="password-repeat" type="password" autocomplete="new-password"></div>
+      <p id="validation" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="cancel" type="button" class="secondary">取消</button><button id="confirm" type="submit" class="accent">确认</button></div>
+    </form>
+  </dialog>
+  <script src="app.js"></script>
+</body>
+</html>

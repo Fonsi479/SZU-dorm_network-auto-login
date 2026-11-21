@@ -1,26 +1,34 @@
 # Windows 桌面客户端
 
-入口文件：`szu_windows_desktop.py`；最终用户运行 PyInstaller 生成的 `SZU Campus Network.exe`，无需 Python 或命令行。无密码自动化入口为 `szu-campus-netctl.exe`。
+解压与处理器架构对应的 Windows ZIP，打开 `SZU Campus Network.exe`。窗口使用本机 Microsoft Edge WebView2 Evergreen Runtime 显示随程序打包的 TypeScript 界面。缺少运行时时，可使用微软的 Evergreen 安装程序。[WebView2 下载](https://developer.microsoft.com/microsoft-edge/webview2/#download)
 
-界面与 macOS 状态栏客户端完全独立：
+**概览**显示当前网络、自动恢复状态、宿舍和教学区账号状态、宿舍在线设备数。可在此登录、退出、暂停或恢复自动登录，修改各校区的账号、密码和启用状态，以及设置开机自启。密码保存到 Windows 凭据管理器。只有手动登录遇到设备上限时，窗口才会询问是否强制切换。
 
-- “概览”页：Dorm/Teaching 状态、网络状态、登录控制、独立凭据与 Windows 开机自启。
-- “诊断与日志”页：配置、日志、报告、暂停重置与脱敏输出。
-- 关闭窗口：停止状态刷新；源码模式下还会终止仍在运行的隐藏控制子进程。
+**诊断与日志**可打开配置和日志、生成诊断报告、重置暂停状态。页面跟随系统浅色或深色设置，支持键盘切换标签页。关闭窗口会停止后台检查。
 
-冻结版在后台工作线程内执行控制动作并把输出送回 GUI，避免 `--windowed` 程序缺少标准输出，也避免单文件程序每次点击按钮都重新解压运行时。
+## 开发与离线验证
 
-源码测试需要先构建 Rust 动态库。构建 EXE 需要与目标架构一致的 Python，以及对应的 Visual Studio C++ 构建工具。
+界面源码位于 `ui/`。TypeScript 编译结果、样式与 HTML 合并为 `build/windows-assets/ui/index.html`，由本地 WebView2 窗口加载。类型检查和资源构建在仓库根目录运行。
 
-```powershell
-rustup target add x86_64-pc-windows-msvc
-cargo build --locked --release --manifest-path rust/core/Cargo.toml --target x86_64-pc-windows-msvc
-py -3 -m unittest tests.test_windows_desktop
-py -3 -m py_compile apps\windows_desktop\szu_windows_desktop.py
-py -3 scripts\build_windows_exe.py --version 2.0.0
-py -3 scripts\build_windows_package.py --version 2.0.0 --release-label beta.1 --architecture x64
+```sh
+npm ci --prefix apps/windows_desktop/ui
+npm run check --prefix apps/windows_desktop/ui
+npm run build --prefix apps/windows_desktop/ui
 ```
 
-ARM64 构建使用 `aarch64-pc-windows-msvc`、`requirements-windows-arm64.lock` 和 `--architecture arm64`。GUI 和 JSON CLI 各自内置 `szu_core.dll`，两者的 `--self-test` 都会在离线模式检查核心接口版本。
+Windows 构建机需要 Node/npm、与目标架构匹配的 Python、Rust MSVC 目标和 Visual Studio C++ 工具链。构建脚本会编译前端、共享认证库和窗口库，并生成 GUI 与 JSON CLI。最终用户只需解压对应的程序包，并具备 WebView2 运行时。
 
-Teaching 默认关闭且注销禁用，等待真实校园环境验收。公开 Beta 未执行 Authenticode、Defender/SmartScreen 声誉验收；下载后必须核对同一 Release 中的 `.sha256` 文件。
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-windows.lock
+.\.venv\Scripts\python.exe scripts/build_windows_exe.py --version 2.0.0
+.\.venv\Scripts\python.exe scripts/build_windows_package.py --version 2.0.0 --release-label beta.2 --architecture x64
+& ".\dist\windows-app\SZU Campus Network.exe" --self-test
+& ".\dist\windows-app\SZU Campus Network.exe" --ui-review
+```
+
+ARM64 构建使用 `requirements-windows-arm64.lock` 和 `--architecture arm64`。`--self-test` 检查共享核心并等待真实 WebView2 页面完成状态读取。`--ui-review` 使用内存中的演示数据，便于离线检查窗口。公开自动化入口继续使用 `szu-campus-netctl.exe --json`，该接口不接收密码。
+
+## 进程内接口
+
+`desktop_backend.py` 提供窗口可用的固定命令，执行后台检查和 Windows 系统操作。`webview_host.py` 转发本地页面请求，`rust/windows-webview/` 管理窗口与 WebView2 消息循环。页面资源随 GUI 分发；窗口不启动 HTTP 服务。教学区默认关闭，教学区注销等待校园网实测。

@@ -6,12 +6,12 @@
 
 ## 下载与版本
 
-当前源码中的 macOS 候选是 `2.0.0-beta.2`，Windows 仍为 `2.0.0-beta.1`；两者都不是生产稳定版。GitHub 自动生成的 `Source code` 包含完整双平台源码；普通用户应下载与系统对应的 ZIP，而不是源码包。
+当前分支的 macOS 和 Windows 候选版本均为 `2.0.0-beta.2`。GitHub 自动生成的 `Source code` 包含完整双平台源码；普通用户应下载与系统对应的 ZIP，而不是源码包。
 
 | 版本线 | macOS | Windows | 状态 |
 |---|---|---|---|
-| 2.0 Beta 2 / Beta 1 | `macos-v2.0.0-beta.2`（待发布） | [`windows-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.1) | macOS 新增可嵌入 Runtime；Teaching 默认关闭；分平台 prerelease |
-| 2.0 Beta 1 | [`macos-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.1) | — | 已发布 macOS 历史候选 |
+| 2.0 Beta 2 | `macos-v2.0.0-beta.2`（待发布） | `windows-v2.0.0-beta.2`（本地候选） | macOS 嵌入式运行时、Windows TypeScript 界面 |
+| 2.0 Beta 1 | [`macos-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.1) | [`windows-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.1) | 历史候选 |
 | 1.x Legacy | [`macos-v1.1.0`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v1.1.0) | [`windows-v1.0.0`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v1.0.0) | Dorm-only 历史归档，不含 v2 安全修复 |
 
 macOS 与 Windows 始终使用独立 Tag、Release 和资产，但 v2 源码统一由 `main` 维护。完整分支、版本号和晋级规则见 [版本与发行策略](docs/VERSIONING_AND_RELEASES.md)。
@@ -40,7 +40,7 @@ macOS 与 Windows 始终使用独立 Tag、Release 和资产，但 v2 源码统�
 
 ## 独立发行
 
-macOS 与 Windows 在进程内调用同一份 Rust 核心，处理宿舍 DrCOM、教学区深澜、登录调度和状态转换。macOS 用 Swift 集成菜单栏和钥匙串，Windows 用 Python 集成桌面窗口和凭据管理器。两端分别构建和发布。
+macOS 与 Windows 在进程内调用同一份 Rust 核心，处理宿舍 DrCOM、教学区深澜、登录调度和状态转换。macOS 用 Swift 集成菜单栏和钥匙串，Windows 用 TypeScript 编写界面，通过 WebView2 和 Python 后台连接系统凭据管理器及 Rust 核心。两端分别构建和发布。
 
 ### macOS
 
@@ -76,7 +76,7 @@ dist/SZU Dorm Login.app
 
 ### Windows
 
-- Windows 10/11 分别提供原生 x64 和 ARM64 包。两个可执行文件都内置 Rust 核心，用户可直接运行。
+- Windows 10/11 分别提供原生 x64 和 ARM64 包。两个可执行文件都内置 Rust 核心。GUI 还需要 Microsoft Edge WebView2 Evergreen Runtime，JSON CLI 可独立运行。
 - `SZU Campus Network.exe` 是 GUI；`szu-campus-netctl.exe` 是 JSON CLI。
 - 密码只通过 GUI 写入 Windows Credential Manager；CLI 不接受密码字段、参数、环境变量或配置值。
 
@@ -88,14 +88,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 python3 scripts/verify_windows_package.py --package-root .
 ```
 
-在 Windows 上使用同架构的 Python、Rust MSVC 目标及对应的 Visual Studio C++ 构建工具生成 PE 文件。
+Windows 构建机使用 Node/npm 编译界面，使用同架构的 Python、Rust MSVC 目标和 Visual Studio C++ 工具链生成 PE 文件。
 
 ```powershell
 # x64。ARM64 改用 aarch64-pc-windows-msvc、requirements-windows-arm64.lock 和 --architecture arm64
 rustup target add x86_64-pc-windows-msvc
-py -3 -m pip install --require-hashes -r requirements-windows.lock
-py -3 scripts\build_windows_exe.py --version 2.0.0
-py -3 scripts\build_windows_package.py --version 2.0.0 --release-label beta.1 --architecture x64
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-windows.lock
+.\.venv\Scripts\python.exe scripts\build_windows_exe.py --version 2.0.0
+.\.venv\Scripts\python.exe scripts\build_windows_package.py --version 2.0.0 --release-label beta.2 --architecture x64
 ```
 
 ## JSON CLI 契约
@@ -177,8 +178,8 @@ dependencies: [
 ```text
 Package.swift                  可从 Git URL 直接引用的公开 SwiftPM 入口
 macos/                         原生 Swift App、CLI、SZUNETFeature/Embedded 与测试
-apps/windows_desktop/          Windows Tk GUI
-src/szu_netlogin/              Windows/Python Provider、Coordinator 与 CLI
+apps/windows_desktop/          Windows TypeScript 界面与桌面后台
+src/szu_netlogin/              Windows/Python 平台适配和 CLI
 protocol-spec/                 双平台共享 Schema、Fixture、向量和错误码
 packaging/windows/             PyInstaller spec
 scripts/                       平台构建、验证、SBOM 与发行脚本

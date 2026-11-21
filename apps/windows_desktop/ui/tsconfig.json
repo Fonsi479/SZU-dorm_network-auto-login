@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "target": "ES2021",
+    "lib": ["ES2021", "DOM", "DOM.Iterable"],
+    "module": "none",
+    "strict": true,
+    "noEmitOnError": true,
+    "outFile": "../../../build/windows-ui/app.js",
+    "removeComments": true
+  },
+  "files": ["app.ts"]
+}

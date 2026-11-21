@@ -6,9 +6,12 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
+import os
 import re
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 
@@ -25,6 +28,10 @@ SOURCE_REQUIRED_PATHS = (
     "config.example.yaml",
     "apps/windows_desktop/README.md",
     "apps/windows_desktop/szu_windows_desktop.py",
+    "apps/windows_desktop/desktop_backend.py",
+    "apps/windows_desktop/webview_host.py",
+    "apps/windows_desktop/ui/package.json",
+    "apps/windows_desktop/ui/package-lock.json",
     "packaging/windows/SZUDormLogin.spec",
     "packaging/windows/SZUCampusNetCtl.spec",
     "scripts/build_windows_exe.py",
@@ -42,6 +49,10 @@ SOURCE_REQUIRED_PATHS = (
     "rust/core/Cargo.lock",
     "rust/core/THIRD_PARTY_LICENSES.txt",
     "rust/core/src/lib.rs",
+    "rust/windows-webview/Cargo.toml",
+    "rust/windows-webview/Cargo.lock",
+    "rust/windows-webview/THIRD_PARTY_LICENSES.txt",
+    "rust/windows-webview/src/lib.rs",
 )
 
 def verify_source(root: Path) -> list[str]:
@@ -60,9 +71,9 @@ def verify_source(root: Path) -> list[str]:
         failures,
     )
     for marker in (
-        "class SzuDormWindowsApp",
-        "def set_windows_startup_enabled",
-        "def run_frozen_self_test",
+        "def main(",
+        '"--self-test"',
+        "run_window(backend.request, mode=mode)",
     ):
         if marker not in desktop_source:
             failures.append(f"Windows 客户端缺少实现：{marker}")
@@ -81,7 +92,9 @@ def verify_source(root: Path) -> list[str]:
     spec = _read_text(root / "packaging/windows/SZUDormLogin.spec", failures)
     for marker in (
         'name="SZU Campus Network"', "console=False", "uac_admin=False",
-        'binaries=[(str(ASSET_DIR / "szu_core.dll"), ".")]',
+        '(str(ASSET_DIR / "szu_core.dll"), ".")',
+        '(str(ASSET_DIR / "szu_webview.dll"), ".")',
+        '(str(ASSET_DIR / "ui" / "index.html"), "ui")',
     ):
         if marker not in spec:
             failures.append(f"Windows GUI spec 缺少安全构建标记：{marker}")
@@ -95,18 +108,28 @@ def verify_source(root: Path) -> list[str]:
     ):
         if marker not in cli_spec:
             failures.append(f"Windows CLI spec 缺少安全构建标记：{marker}")
+    for marker in ("szu_webview.dll", "ui/index.html"):
+        if marker in cli_spec:
+            failures.append(f"Windows CLI spec 引用了 GUI 资源：{marker}")
     packaging_inputs = spec + cli_spec + _read_text(root / "scripts/build_windows_package.py", failures)
     for marker in ("macos/", "build_app.sh", "verify_app.sh", "SourceBoundHTTPTransport"):
         if marker in packaging_inputs:
             failures.append(f"Windows 资产输入引用 macOS 内容：{marker}")
 
-    for source_path in sorted(root.rglob("*.py")):
-        if any(part in {".venv-szu-dorm-login", "build", "dist", "__pycache__", "macos", "target"} for part in source_path.parts):
-            continue
-        try:
-            ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
-        except (OSError, UnicodeError, SyntaxError) as exc:
-            failures.append(f"Python 语法检查失败：{source_path.relative_to(root)}：{exc}")
+    excluded = {".git", ".build", "build", "dist", "__pycache__", "macos", "target",
+                "node_modules", "archive", "raw", "logs", "venv"}
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = sorted(
+            name for name in dirs if name not in excluded and not name.startswith(".venv")
+        )
+        for name in sorted(files):
+            if not name.endswith(".py"):
+                continue
+            source_path = Path(directory, name)
+            try:
+                ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+            except (OSError, UnicodeError, SyntaxError) as exc:
+                failures.append(f"Python 语法检查失败：{source_path.relative_to(root)}：{exc}")
     return failures
 
 
@@ -181,6 +204,68 @@ def verify_executable(
     return failures
 
 
+def _frozen_archive(executable: Path):
+    from PyInstaller.archive.readers import ArchiveReadError, CArchiveReader
+
+    try:
+        return CArchiveReader(str(executable))
+    except ArchiveReadError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _pe_identity(image) -> tuple[int, int]:
+    header = image.read(64)
+    if len(header) < 64 or header[:2] != b"MZ":
+        raise ValueError("invalid DOS header")
+    image.seek(struct.unpack_from("<I", header, 0x3C)[0])
+    pe = image.read(24)
+    if len(pe) != 24 or pe[:4] != b"PE\0\0":
+        raise ValueError("invalid PE header")
+    return struct.unpack_from("<H", pe, 4)[0], struct.unpack_from("<H", pe, 22)[0]
+
+
+def verify_frozen_assets(executable: Path, *, gui: bool) -> list[str]:
+    try:
+        archive = _frozen_archive(executable)
+        names = {name.replace("\\", "/").lower(): name for name in archive.toc}
+        pyz_name, = (name for name in archive.toc if name.lower().endswith(".pyz"))
+        modules = archive.open_embedded_archive(pyz_name).toc
+        with executable.open("rb") as image:
+            machine, _ = _pe_identity(image)
+    except (ImportError, KeyError, OSError, TypeError, ValueError, EOFError, RuntimeError, struct.error, zlib.error) as exc:
+        return [f"无法验证 PyInstaller 封装内容：{exc}"]
+
+    failures = []
+    native_libraries = ["szu_core.dll", "vcruntime140.dll"]
+    if machine == MACHINE_TYPES["x64"]:
+        native_libraries.append("vcruntime140_1.dll")
+    if gui:
+        native_libraries.append("szu_webview.dll")
+        if "ui/index.html" not in names:
+            failures.append("Windows GUI 缺少内嵌 TypeScript 页面")
+    elif {"szu_webview.dll", "webview2loader.dll", "msedgewebview2.exe"} & names.keys() or any(
+        name.startswith("ui/") for name in names
+    ):
+        failures.append("Windows CLI 含有 WebView2 GUI 资源")
+    if not gui and any(name.startswith("apps.windows_desktop") for name in modules):
+        failures.append("Windows CLI 含有桌面模块")
+    if any(
+        name.startswith(("tkinter", "_tkinter", "tk", "tcl", "_tk_data/", "_tcl_data/"))
+        for name in names.keys() | modules.keys()
+    ):
+        failures.append("Windows 包含 tk/Tcl GUI 资源")
+
+    for dll in native_libraries:
+        try:
+            with io.BytesIO(archive.extract(names[dll])) as image:
+                dll_machine, characteristics = _pe_identity(image)
+            if dll_machine != machine or not characteristics & 0x2000:
+                raise ValueError("wrong PE machine or missing DLL flag")
+        except (KeyError, OSError, TypeError, ValueError, struct.error, zlib.error) as exc:
+            failures.append(f"Windows 封装动态库缺失或无效：{dll}：{exc}")
+    return failures
+
+
 def verify_release(root: Path, *, expected_architecture: str | None = None) -> list[str]:
     failures = verify_executable(
         root / EXECUTABLE_NAME,
@@ -192,6 +277,9 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         expected_subsystem=3,
         expected_architecture=expected_architecture,
     )
+    if not failures:
+        failures += verify_frozen_assets(root / EXECUTABLE_NAME, gui=True)
+        failures += verify_frozen_assets(root / CLI_EXECUTABLE_NAME, gui=False)
     for relative in (
         "README.txt",
         "SHA256.txt",
@@ -201,6 +289,7 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         "CHANGELOG.txt",
         "THIRD_PARTY_NOTICES.txt",
         "RUST-THIRD-PARTY-LICENSES.txt",
+        "WEBVIEW-THIRD-PARTY-LICENSES.txt",
         "SBOM.spdx.json",
         "BUILD-PROVENANCE.json",
     ):
@@ -222,6 +311,7 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         "CHANGELOG.txt",
         "THIRD_PARTY_NOTICES.txt",
         "RUST-THIRD-PARTY-LICENSES.txt",
+        "WEBVIEW-THIRD-PARTY-LICENSES.txt",
         "SBOM.spdx.json",
         "BUILD-PROVENANCE.json",
     }
@@ -314,6 +404,8 @@ def main(argv: list[str] | None = None) -> int:
             expected_subsystem=expected_subsystem,
             expected_architecture=args.architecture,
         )
+        if not failures and expected_subsystem is not None:
+            failures += verify_frozen_assets(target, gui=expected_subsystem == 2)
     elif args.release_root:
         target = args.release_root.expanduser().resolve()
         failures = verify_release(target, expected_architecture=args.architecture)

@@ -38,6 +38,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           architecture: ${{ matrix.architecture }}
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
@@ -47,9 +52,18 @@ jobs:
           cargo test --locked --manifest-path rust/core/Cargo.toml --target ${{ matrix.rust-target }}
           cargo build --locked --release --manifest-path rust/core/Cargo.toml --target ${{ matrix.rust-target }}
 
-      - name: Run regression tests and Tk smoke test
+      - name: Check the locked Windows WebView2 host
         env:
-          SZU_RUN_TK_SMOKE: "1"
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo check --locked --manifest-path rust/windows-webview/Cargo.toml --target ${{ matrix.rust-target }}
+
+      - name: Compile the locked TypeScript frontend
+        working-directory: apps/windows_desktop/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Run desktop bridge and regression tests
         run: python -m unittest discover -s tests -v
 
       - name: Verify Windows-only source boundary
@@ -80,6 +94,11 @@ jobs:
           python-version: "3.12"
           architecture: ${{ matrix.architecture }}
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
       - name: Install Rust target
         run: rustup target add ${{ matrix.rust-target }}
 
@@ -89,7 +108,27 @@ jobs:
       - name: Build standalone windowed executable
         run: python scripts/build_windows_exe.py --version 2.0.0
 
-      - name: Verify PE file and frozen self-test
+      - name: Ensure WebView2 Runtime is available for native smoke tests
+        shell: pwsh
+        run: |
+          $product = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $versions = foreach ($hive in @('HKLM:\SOFTWARE\WOW6432Node', 'HKCU:\SOFTWARE')) {
+            Get-ItemPropertyValue -Path "$hive\Microsoft\EdgeUpdate\Clients\$product" -Name pv -ErrorAction SilentlyContinue
+          }
+          if (-not ($versions | Where-Object { $_ -match '^[1-9]\d*(\.\d+){3}$' })) {
+            $bootstrapper = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
+            $signature = Get-AuthenticodeSignature $bootstrapper
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+              throw 'WebView2 bootstrapper signature validation failed.'
+            }
+            $process = Start-Process -FilePath $bootstrapper -ArgumentList '/silent','/install' -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              throw "WebView2 Runtime installer exited with $($process.ExitCode)"
+            }
+          }
+
+      - name: Verify PE, frozen asset boundaries and native self-tests
         shell: pwsh
         run: |
           python scripts/verify_windows_package.py --architecture ${{ matrix.architecture }} --executable "dist/windows-app/SZU Campus Network.exe"
@@ -105,16 +144,16 @@ jobs:
 
       - name: Assemble end-user double-click package
         run: |
-          python scripts/build_windows_package.py --version 2.0.0 --release-label beta.1 --architecture ${{ matrix.architecture }} --executable "dist/windows-app/SZU Campus Network.exe" --cli-executable "dist/windows-app/szu-campus-netctl.exe"
-          python scripts/verify_windows_package.py --architecture ${{ matrix.architecture }} --release-root "dist/windows-staging/SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.1"
+          python scripts/build_windows_package.py --version 2.0.0 --release-label beta.2 --architecture ${{ matrix.architecture }} --executable "dist/windows-app/SZU Campus Network.exe" --cli-executable "dist/windows-app/szu-campus-netctl.exe"
+          python scripts/verify_windows_package.py --architecture ${{ matrix.architecture }} --release-root "dist/windows-staging/SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.2"
 
       - name: Upload Windows GUI package
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.1
+          name: SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.2
           path: |
-            dist/release/SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.1.zip
-            dist/release/SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.1.zip.sha256
+            dist/release/SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.2.zip
+            dist/release/SZU-Campus-Network-Windows-${{ matrix.architecture }}-v2.0.0-beta.2.zip.sha256
             dist/windows-app/SZU Campus Network.exe
             dist/windows-app/szu-campus-netctl.exe
           if-no-files-found: error

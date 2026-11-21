@@ -17,10 +17,10 @@ from scripts.build_windows_package import (
 )
 from scripts.generate_sbom import generate, git_revision
 from scripts.scan_release_artifacts import scan_directory, scan_zip
-from scripts.verify_windows_package import verify_executable, verify_release, verify_source
+from scripts.verify_windows_package import verify_executable, verify_frozen_assets, verify_release, verify_source
 
 
-def synthetic_pe(*, subsystem: int, machine: int = 0x8664) -> bytes:
+def synthetic_pe(*, subsystem: int, machine: int = 0x8664, dll: bool = False) -> bytes:
     payload = bytearray(1_000_002)
     payload[:2] = b"MZ"
     pe_offset = 0x80
@@ -36,7 +36,7 @@ def synthetic_pe(*, subsystem: int, machine: int = 0x8664) -> bytes:
         0,
         0,
         0xF0,
-        0x0022,
+        0x2022 if dll else 0x0022,
     )
     optional_offset = pe_offset + 24
     struct.pack_into("<H", payload, optional_offset, 0x020B)
@@ -103,11 +103,15 @@ class WindowsPackagingTests(unittest.TestCase):
                 "charset-normalizer==3.5.1 " + continuation
                 + "    --hash=sha256:" + "a" * 64 + "\n"
             )
-            with mock.patch("scripts.generate_sbom.cargo_packages", return_value=[
-                ("encoding_rs", "0.8.44", "BSD-3-Clause"),
+            with mock.patch("scripts.generate_sbom.cargo_packages", side_effect=[
+                [("encoding_rs", "0.8.44", "BSD-3-Clause")],
+                [("webview2-com", "0.1.0", "MIT")],
             ]) as cargo:
                 payload = generate(root, "windows", windows_architecture="arm64")
-        cargo.assert_called_once_with(root, "aarch64-pc-windows-msvc")
+        self.assertEqual(cargo.call_args_list, [
+            mock.call(root, "aarch64-pc-windows-msvc"),
+            mock.call(root, "aarch64-pc-windows-msvc", crate="windows-webview"),
+        ])
         self.assertEqual(payload["name"], "SZU-Campus-Network-windows-arm64-2.0.0")
         locators = {
             ref["referenceLocator"]
@@ -115,6 +119,7 @@ class WindowsPackagingTests(unittest.TestCase):
             for ref in package.get("externalRefs", [])
         }
         self.assertIn("pkg:cargo/encoding_rs@0.8.44", locators)
+        self.assertIn("pkg:cargo/webview2-com@0.1.0", locators)
         self.assertIn("pkg:pypi/charset-normalizer@3.5.1", locators)
         self.assertNotIn("pkg:pypi/charset-normalizer@3.4.9", locators)
 
@@ -153,14 +158,35 @@ class WindowsPackagingTests(unittest.TestCase):
             (root / "CHANGELOG.txt").write_text("changes\n", encoding="ascii")
             (root / "THIRD_PARTY_NOTICES.txt").write_text("notices\n", encoding="ascii")
             (root / "RUST-THIRD-PARTY-LICENSES.txt").write_text("notices\n", encoding="ascii")
+            (root / "WEBVIEW-THIRD-PARTY-LICENSES.txt").write_text("notices\n", encoding="ascii")
             (root / "SBOM.spdx.json").write_text("{}\n", encoding="ascii")
             (root / "BUILD-PROVENANCE.json").write_text("{}\n", encoding="ascii")
             write_release_checksums(root)
-            self.assertEqual(verify_release(root), [])
-
-            (root / "README.txt").write_text("tampered\n", encoding="ascii")
-            failures = verify_release(root)
+            with mock.patch("scripts.verify_windows_package.verify_frozen_assets", return_value=[]) as frozen:
+                self.assertEqual(verify_release(root), [])
+                frozen.assert_has_calls([
+                    mock.call(root / "SZU Campus Network.exe", gui=True),
+                    mock.call(root / "szu-campus-netctl.exe", gui=False),
+                ])
+                (root / "README.txt").write_text("tampered\n", encoding="ascii")
+                failures = verify_release(root)
             self.assertTrue(any("校验失败" in failure for failure in failures))
+
+    def test_frozen_asset_boundaries_and_rust_dll_architecture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / "frozen.exe"
+            executable.write_bytes(synthetic_pe(subsystem=2))
+            archive = mock.Mock(toc={
+                "PYZ.pyz": None, "ui\\index.html": None, "szu_core.dll": None, "szu_webview.dll": None,
+                "VCRUNTIME140.dll": None, "VCRUNTIME140_1.dll": None,
+            })
+            archive.open_embedded_archive.return_value.toc = {"src.szu_netlogin.windows_product": None}
+            archive.extract.return_value = synthetic_pe(subsystem=2, dll=True)
+            with mock.patch("scripts.verify_windows_package._frozen_archive", return_value=archive):
+                self.assertEqual(verify_frozen_assets(executable, gui=True), [])
+                self.assertTrue(any("GUI 资源" in item for item in verify_frozen_assets(executable, gui=False)))
+                archive.extract.return_value = synthetic_pe(subsystem=2, machine=0xAA64, dll=True)
+                self.assertTrue(any("wrong PE machine" in item for item in verify_frozen_assets(executable, gui=True)))
 
     def test_executable_rejects_mz_only_and_wrong_subsystem(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -34,3 +34,4 @@ config.yaml
 *.private.yaml
 
 rust/core/target/
+apps/windows_desktop/ui/node_modules/

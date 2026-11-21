@@ -8,7 +8,7 @@
 - [ ] Dorm baseline test count has not decreased.
 - [ ] Teaching is default-off and real-campus gaps are marked `PENDING_CAMPUS_VALIDATION`.
 - [ ] macOS Release/App build, signature verification and helper CLI self-test pass.
-- [ ] Windows tests, dual-PE PyInstaller build, frozen self-tests and package verifier pass in Windows.
+- [ ] Windows tests, GUI and CLI packaging, the offline TypeScript/WebView2 render check and the CLI self-test pass for x64 and ARM64.
 - [ ] No release contains the other platform's source/runtime.
 - [ ] Configuration and diagnostic permissions/ACLs are verified.
 - [ ] Dependency versions are locked; SBOM, LICENSE and third-party notices are included.

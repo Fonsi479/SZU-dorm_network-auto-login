@@ -53,15 +53,26 @@ def prepare_windows_assets(root: Path, version: str) -> Path:
     return asset_dir
 
 
-def build_rust_core(root: Path, asset_dir: Path) -> None:
+def build_typescript_ui(root: Path, asset_dir: Path) -> None:
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    if not npm or not shutil.which("node"):
+        raise ValueError("找不到 Node.js 和 npm，请先安装 Node.js 工具链")
+    ui_dir = root / "apps" / "windows_desktop" / "ui"
+    subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=ui_dir, check=True)
+    subprocess.run([npm, "run", "build"], cwd=ui_dir, check=True)
+    if not (asset_dir / "ui" / "index.html").is_file():
+        raise ValueError("TypeScript 构建未生成 build/windows-assets/ui/index.html")
+
+
+def build_rust_libraries(root: Path, asset_dir: Path) -> None:
     platform = sysconfig.get_platform()
     target = RUST_TARGETS.get(platform)
     if target is None:
         raise ValueError(f"请使用 Windows x64 或 ARM64 的原生 Python，当前平台为 {platform}")
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
     cargo = shutil.which("cargo") or str(cargo_home / "bin" / "cargo.exe")
-    core = root / "rust" / "core"
-    target_dir = core / "target"
+    if not Path(cargo).is_file():
+        raise ValueError("找不到 Cargo，请安装 Rust MSVC 目标和相应的 Visual Studio C++ 构建工具")
     environment = os.environ.copy()
     flags = environment.get("CARGO_ENCODED_RUSTFLAGS")
     if flags is None:
@@ -71,17 +82,25 @@ def build_rust_core(root: Path, asset_dir: Path) -> None:
         f"--remap-path-prefix={root}=/szunet",
         f"--remap-path-prefix={cargo_home}=/cargo",
     )))
-    subprocess.run(
-        [
-            cargo, "build", "--locked", "--release", "--lib",
-            "--manifest-path", str(core / "Cargo.toml"),
-            "--target-dir", str(target_dir), "--target", target,
-        ],
-        cwd=root,
-        env=environment,
-        check=True,
-    )
-    shutil.copyfile(target_dir / target / "release" / "szu_core.dll", asset_dir / "szu_core.dll")
+    for directory, filename in (("core", "szu_core.dll"), ("windows-webview", "szu_webview.dll")):
+        crate = root / "rust" / directory
+        target_dir = crate / "target"
+        crate_environment = environment
+        if directory == "windows-webview":
+            # Link the SDK loader's C++ runtime into this DLL.
+            crate_environment = dict(environment)
+            crate_environment["CARGO_ENCODED_RUSTFLAGS"] += "\x1f-C\x1ftarget-feature=+crt-static"
+        subprocess.run(
+            [
+                cargo, "build", "--locked", "--release", "--lib",
+                "--manifest-path", str(crate / "Cargo.toml"),
+                "--target-dir", str(target_dir), "--target", target,
+            ],
+            cwd=root,
+            env=crate_environment,
+            check=True,
+        )
+        shutil.copyfile(target_dir / target / "release" / filename, asset_dir / filename)
 
 
 def _write_version_info(
@@ -204,9 +223,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        build_rust_core(root, asset_dir)
+        build_typescript_ui(root, asset_dir)
+        build_rust_libraries(root, asset_dir)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        print(f"[失败] 构建 Rust 核心失败：{exc}", file=sys.stderr)
+        print(f"[失败] 构建 Windows 运行资源失败：{exc}", file=sys.stderr)
         return 1
 
     dist_dir = root / "dist" / "windows-app"

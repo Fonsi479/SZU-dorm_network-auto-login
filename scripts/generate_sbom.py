@@ -75,8 +75,10 @@ def parse_swift_resolved(path: Path) -> list[tuple[str, str]]:
     return packages
 
 
-def cargo_packages(root: Path, target: str | None = None) -> list[tuple[str, str, str]]:
-    manifest = root / "rust" / "core" / "Cargo.toml"
+def cargo_packages(
+    root: Path, target: str | None = None, *, crate: str = "core"
+) -> list[tuple[str, str, str]]:
+    manifest = root / "rust" / crate / "Cargo.toml"
     executable = "cargo.exe" if os.name == "nt" else "cargo"
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / executable)
     command = [
@@ -87,7 +89,7 @@ def cargo_packages(root: Path, target: str | None = None) -> list[tuple[str, str
         command.extend(("--filter-platform", target))
     result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise ValueError("Cargo dependency metadata is unavailable. Build the locked Rust core first.")
+        raise ValueError(f"Cargo dependency metadata for {crate} is unavailable. Build the locked crate first.")
     payload = json.loads(result.stdout)
     return [
         (package["name"], package["version"], (package.get("license") or "NOASSERTION").replace("/", " OR "))
@@ -187,9 +189,12 @@ def generate(
         }
     ]
     packages.extend(package_record(name, version, ecosystem=kind) for name, version, kind in unique)
+    rust_packages = set(cargo_packages(root, cargo_target))
+    if platform == "windows":
+        rust_packages.update(cargo_packages(root, cargo_target, crate="windows-webview"))
     packages.extend(
         package_record(name, version, ecosystem="cargo", license_expression=license_expression)
-        for name, version, license_expression in sorted(cargo_packages(root, cargo_target))
+        for name, version, license_expression in sorted(rust_packages)
     )
     relationships = [
         {"spdxElementId": document_id, "relationshipType": "DESCRIBES", "relatedSpdxElement": root_id}

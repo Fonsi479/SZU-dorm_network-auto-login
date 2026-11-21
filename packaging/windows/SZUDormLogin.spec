@@ -9,19 +9,23 @@ ASSET_DIR = ROOT / "build" / "windows-assets"
 hiddenimports = collect_submodules("keyring.backends")
 datas = [
     (str(ROOT / "config.example.yaml"), "."),
+    (str(ASSET_DIR / "ui" / "index.html"), "ui"),
     *copy_metadata("keyring"),
 ]
 
 a = Analysis(
     [str(ROOT / "apps" / "windows_desktop" / "szu_windows_desktop.py")],
     pathex=[str(ROOT)],
-    binaries=[(str(ASSET_DIR / "szu_core.dll"), ".")],
+    binaries=[
+        (str(ASSET_DIR / "szu_core.dll"), "."),
+        (str(ASSET_DIR / "szu_webview.dll"), "."),
+    ],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=["tkinter", "_tkinter"],
     noarchive=False,
     optimize=0,
 )

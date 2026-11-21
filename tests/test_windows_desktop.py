@@ -1,51 +1,67 @@
 from __future__ import annotations
 
-import os
+import json
 import subprocess
+import sys
 import threading
-import tkinter as tk
 import unittest
 from pathlib import Path
-from queue import Queue
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
-from apps.windows_desktop.szu_windows_desktop import (
-    AutoLoginBackoff,
-    DEFAULT_CONFIG_TEMPLATE,
-    DesktopStatusResult,
-    SzuDormWindowsApp,
-    build_control_env,
-    get_windows_startup_link,
-    hidden_popen_options,
-    is_windows_startup_enabled,
-    online_devices_label,
-    portal_session_label,
-    run_frozen_control_action,
-    run_frozen_self_test,
-    set_windows_startup_enabled,
-    should_start_auto_login,
-)
-from src.szu_netlogin.config import _parse_yaml, validate_config
-from src.szu_netlogin.dorm_drcom_client import PortalSessionFact
-from src.szu_netlogin.portal_detect import NetworkStatus
+from apps.windows_desktop import desktop_backend as desktop
+from apps.windows_desktop import szu_windows_desktop as entry
+from src.szu_netlogin.config import _parse_yaml, load_config, validate_config
+from src.szu_netlogin.contracts import AuthOutcome, AuthResult
+
+BACKEND = "apps.windows_desktop.desktop_backend"
+
+
+def snapshot(
+    network: str = "dorm",
+    state: str = "offline",
+    count: int | None = 2,
+    *,
+    generation: int = 0,
+    paused: bool = False,
+    error: str | None = None,
+) -> dict:
+    def provider(enabled: bool, current_state: str, account: str) -> dict:
+        return {
+            "enabled": enabled,
+            "state": current_state,
+            "account": account,
+            "accountMatch": current_state == "online",
+            "errorCode": error,
+            "onlineDeviceCount": count,
+            "onlineDeviceLimit": 3,
+        }
+
+    return {
+        "networkContext": network,
+        "paused": paused,
+        "pauseDescription": "手动暂停" if paused else "",
+        "autoLoginProvider": network if state == "offline" and network in desktop.PROVIDERS else None,
+        "providers": {
+            "dorm": provider(True, state if network == "dorm" else "blocked", "1***8"),
+            "teaching": provider(True, state if network == "teaching" else "blocked", "9***2@xyw"),
+        },
+        "generation": generation,
+    }
 
 
 class WindowsStartupTests(unittest.TestCase):
-    def test_control_subprocess_forces_utf8_output(self) -> None:
-        self.assertEqual(build_control_env()["PYTHONUTF8"], "1")
-
     def test_startup_detection_and_removal_are_idempotent(self) -> None:
         with TemporaryDirectory() as temp_dir:
             startup_dir = Path(temp_dir)
-            link = get_windows_startup_link(startup_dir)
-            self.assertFalse(is_windows_startup_enabled(startup_dir))
-
+            link = desktop.get_windows_startup_link(startup_dir)
+            self.assertFalse(desktop.is_windows_startup_enabled(startup_dir))
             link.touch()
-            self.assertTrue(is_windows_startup_enabled(startup_dir))
-            self.assertFalse(set_windows_startup_enabled(False, startup_dir))
+            self.assertTrue(desktop.is_windows_startup_enabled(startup_dir))
+            self.assertFalse(desktop.set_windows_startup_enabled(False, startup_dir))
             self.assertFalse(link.exists())
-            self.assertFalse(set_windows_startup_enabled(False, startup_dir))
+            self.assertFalse(desktop.set_windows_startup_enabled(False, startup_dir))
 
     def test_startup_install_uses_hidden_powershell_and_verifies_link(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -59,220 +75,270 @@ class WindowsStartupTests(unittest.TestCase):
                 Path(env["SZU_STARTUP_LINK"]).touch()
                 self.assertEqual(env["SZU_STARTUP_TARGET"], str(launcher[0]))
                 self.assertEqual(env["SZU_STARTUP_ARGS"], launcher[1])
+                self.assertEqual(env["SZU_STARTUP_WORKDIR"], str(launcher[2]))
+                self.assertEqual(kwargs["timeout"], 15)
                 return subprocess.CompletedProcess(command, 0, "", "")
 
-            with patch(
-                "apps.windows_desktop.szu_windows_desktop.run_subprocess_hidden",
-                side_effect=fake_run,
-            ) as run_hidden:
-                self.assertTrue(set_windows_startup_enabled(True, startup_dir, launcher))
-
+            with patch(BACKEND + ".run_subprocess_hidden", side_effect=fake_run) as run_hidden:
+                self.assertTrue(desktop.set_windows_startup_enabled(True, startup_dir, launcher))
+            self.assertTrue(desktop.get_windows_startup_link(startup_dir).is_file())
             run_hidden.assert_called_once()
-            self.assertTrue(is_windows_startup_enabled(startup_dir))
 
     def test_startup_install_reports_powershell_failure(self) -> None:
         with TemporaryDirectory() as temp_dir:
-            launcher = (Path("pythonw.exe"), '"client.py"', Path("."))
+            launcher = (Path("C:/Python/pythonw.exe"), "", Path("C:/SZUNET"))
             failed = subprocess.CompletedProcess(["powershell"], 1, "", "access denied")
-            with patch(
-                "apps.windows_desktop.szu_windows_desktop.run_subprocess_hidden",
-                return_value=failed,
-            ):
+            with patch(BACKEND + ".run_subprocess_hidden", return_value=failed):
                 with self.assertRaisesRegex(RuntimeError, "access denied"):
-                    set_windows_startup_enabled(True, Path(temp_dir), launcher)
+                    desktop.set_windows_startup_enabled(True, Path(temp_dir), launcher)
 
-    def test_non_windows_popen_options_are_empty(self) -> None:
-        with patch("apps.windows_desktop.szu_windows_desktop.os.name", "posix"):
-            self.assertEqual(hidden_popen_options(), {})
 
-    def test_windows_popen_options_hide_child_console(self) -> None:
-        startup_info = Mock(dwFlags=0, wShowWindow=None)
-        with (
-            patch("apps.windows_desktop.szu_windows_desktop.os.name", "nt"),
-            patch(
-                "apps.windows_desktop.szu_windows_desktop.subprocess.STARTUPINFO",
-                return_value=startup_info,
-                create=True,
-            ),
-            patch(
-                "apps.windows_desktop.szu_windows_desktop.subprocess.STARTF_USESHOWWINDOW",
-                1,
-                create=True,
-            ),
-            patch(
-                "apps.windows_desktop.szu_windows_desktop.subprocess.CREATE_NO_WINDOW",
-                0x08000000,
-                create=True,
-            ),
+class DesktopBackendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.config_path = Path(temp.name) / "config.yaml"
+        self.service = Mock(generation=0)
+        self.service.status.return_value = snapshot()
+        self.service.recover_automatically.return_value = AuthResult(AuthOutcome.UNCHANGED, "dorm")
+        self.now = [100.0]
+        self.fake_log = Mock()
+        for name, value in (
+            ("credential_backend_status", (True, "Windows 凭据管理器")),
+            ("is_windows_startup_enabled", False),
+            ("is_paused", False),
+            ("describe_pause_state", ""),
+            ("get_logger", self.fake_log),
         ):
-            options = hidden_popen_options()
-
-        self.assertEqual(options["creationflags"], 0x08000000)
-        self.assertIs(options["startupinfo"], startup_info)
-        self.assertEqual(startup_info.dwFlags, 1)
-        self.assertEqual(startup_info.wShowWindow, 0)
-
-
-class WindowsAppLifecycleTests(unittest.TestCase):
-    def test_status_refresh_skips_default_internet_until_portal_online(self) -> None:
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app._closing = False
-        app._messages = Queue()
-        app._status_lock = threading.Lock()
-        app._refresh_in_progress = True
-        app.logger = Mock()
-        app.service = Mock()
-        app.service.status.return_value = {
-            "networkContext": "teaching",
-            "paused": False,
-            "autoLoginProvider": "teaching",
-            "providers": {
-                "dorm": {"enabled": True, "state": "blocked", "accountMatch": None},
-                "teaching": {
-                    "enabled": True,
-                    "state": "offline",
-                    "accountMatch": None,
-                    "onlineDeviceCount": 0,
-                    "onlineDeviceLimit": 3,
-                },
-            },
-        }
-        app._refresh_status_worker()
-
-        app.service.status.assert_called_once_with()
-        kind, result = app._messages.get_nowait()
-        self.assertEqual(kind, "status")
-        self.assertEqual(result.portal_session_state, "offline")
-        self.assertEqual(result.teaching_session_state, "offline")
-        self.assertEqual(result.auto_login_provider, "teaching")
-        self.assertEqual((result.online_device_count, result.online_device_limit), (0, 3))
-
-    def test_frozen_control_action_captures_output_for_windowed_gui(self) -> None:
-        service = Mock()
-
-        def fake_main(args, *, service):
-            print("门户状态：离线")
-            self.assertIs(service, expected_service)
-            return 0
-
-        expected_service = service
-        with patch("src.szu_netlogin.control.main", side_effect=fake_main):
-            result = run_frozen_control_action(["status"], service=service)
-
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("门户状态：离线", result.stdout)
-
-    def test_frozen_self_test_checks_embedded_config_without_network(self) -> None:
-        self.assertEqual(run_frozen_self_test(), 0)
-
-    def test_dorm_watchdog_runs_for_offline_and_portal_online_recovery(self) -> None:
-        offline = DesktopStatusResult(
-            False,
-            NetworkStatus(True, True, source_ip="172.24.182.13"),
-            auto_login_available=True,
-            portal_session_state="offline",
-            auto_login_provider="dorm",
-            environment_label="dorm",
+            patcher = patch(f"{BACKEND}.{name}", return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.backend = desktop.DesktopBackend(
+            entry.APP_VERSION, service=self.service, config_path=self.config_path, clock=lambda: self.now[0],
         )
-        unknown = DesktopStatusResult(
-            False,
-            NetworkStatus(True, False, source_ip="172.24.182.13"),
-            auto_login_available=True,
-            portal_session_state="unknown",
-            environment_label="unknown",
-        )
-        portal_online = DesktopStatusResult(
-            False,
-            NetworkStatus(True, False, source_ip="172.24.182.13"),
-            portal_session_state="online",
-            portal_session_matches=True,
-            environment_label="dorm",
-        )
+        self.addCleanup(self.backend.close)
 
-        self.assertTrue(should_start_auto_login(False, offline))
-        self.assertTrue(should_start_auto_login(False, portal_online))
-        self.assertFalse(should_start_auto_login(False, unknown))
-        self.assertFalse(should_start_auto_login(True, offline))
-        self.assertEqual(portal_session_label(offline), "已确认离线")
+    def request(self, command: str, **args) -> dict:
+        return self.backend.request(command, args)
 
-    def test_full_device_budget_still_allows_credential_free_recovery_check(self):
-        full = DesktopStatusResult(
-            False,
-            NetworkStatus(True, False, source_ip="172.24.182.13"),
-            environment_label="dorm",
-            auto_login_available=True,
-            portal_session_state="offline",
-            auto_login_provider="dorm",
-            online_device_count=3,
-            online_device_limit=3,
+    def test_first_start_creates_configuration_without_probing(self) -> None:
+        self.assertTrue(self.config_path.is_file())
+        self.service.status.assert_not_called()
+        state = self.backend.state()
+        self.assertEqual(state["providers"]["dorm"]["account"], "未设置")
+        self.assertEqual(state["networkContext"], "unknown")
+        self.assertTrue(state["credentialAvailable"])
+
+    def test_refresh_uses_product_status_without_extra_probe(self) -> None:
+        self.service.status.return_value = snapshot("teaching", "offline", 0)
+        self.assertTrue(self.request("refresh")["success"])
+        self.service.status.assert_called_once_with()
+        self.service.recover_automatically.assert_not_called()
+        state = self.backend.state()
+        self.assertEqual(state["networkContext"], "teaching")
+        self.assertEqual(state["providers"]["teaching"]["state"], "offline")
+        self.assertEqual(state["providers"]["teaching"]["account"], "9***2")
+        self.assertEqual(state["providers"]["teaching"]["onlineDeviceCount"], 0)
+        self.assertTrue(state["updatedAt"])
+
+    def test_refresh_distinguishes_other_online_session_from_this_device(self) -> None:
+        status = snapshot("dorm", "online")
+        status["providers"]["dorm"]["accountMatch"] = False
+        self.service.status.return_value = status
+        self.assertTrue(self.request("refresh")["success"])
+        self.assertEqual(self.backend.state()["providers"]["dorm"]["state"], "otherSession")
+        self.assertTrue(desktop.should_start_auto_login(status))
+
+    def test_refresh_failure_keeps_last_state_and_retries(self) -> None:
+        self.assertTrue(self.request("refresh")["success"])
+        initial = self.backend.state()
+        self.service.status.side_effect = [RuntimeError("untrusted response"), snapshot("dorm", "online")]
+        self.assertFalse(self.request("refresh")["success"])
+        self.assertEqual(self.backend.state()["updatedAt"], initial["updatedAt"])
+        self.assertNotIn("untrusted response", json.dumps(self.backend.state()))
+        self.assertTrue(self.backend.state()["error"])
+        self.now[0] += desktop.STATUS_REFRESH_SECONDS
+        self.backend._watchdog_tick()
+        self.assertIsNone(self.backend.state()["error"])
+        self.assertEqual(self.service.status.call_count, 3)
+
+    def test_transient_generation_failure_never_publishes_fake_provider_off_state(self) -> None:
+        self.assertTrue(self.request("refresh")["success"])
+        self.service.status.return_value = snapshot("unknown", "blocked", error="ENV_NETWORK_CHANGED")
+        self.assertEqual(self.request("refresh")["code"], "ENV_NETWORK_CHANGED")
+        self.assertTrue(self.backend.state()["providers"]["dorm"]["enabled"])
+        self.assertEqual(self.backend.state()["networkContext"], "dorm")
+
+    def test_background_recovery_is_not_a_manual_busy_state(self) -> None:
+        self.service.status.return_value = snapshot("dorm", "online")
+        self.assertTrue(self.request("refresh")["success"])
+        started = threading.Event()
+        release = threading.Event()
+
+        def recover():
+            started.set()
+            release.wait(3)
+            return AuthResult(AuthOutcome.UNCHANGED, "dorm", error_code="SESSION_ONLINE")
+
+        self.service.recover_automatically.side_effect = recover
+        self.now[0] += 6
+        worker = threading.Thread(target=self.backend._watchdog_tick)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertFalse(self.backend.state()["busy"])
+            self.assertEqual(self.request("login")["code"], "OPERATION_IN_PROGRESS")
+            self.service.login.assert_not_called()
+        finally:
+            release.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+
+    def test_close_cancels_operations_and_rejects_further_commands(self) -> None:
+        self.backend.close()
+        self.backend.close()
+        self.service.cancel_pending_operations.assert_called_once_with()
+        self.assertEqual(self.request("login")["code"], "OPERATION_CANCELLED")
+        self.service.login.assert_not_called()
+
+    def test_close_during_refresh_does_not_publish_stale_snapshot(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        result = []
+
+        def probe():
+            started.set()
+            release.wait(3)
+            return snapshot("dorm", "online")
+
+        self.service.status.side_effect = probe
+        self.service.cancel_pending_operations.side_effect = release.set
+        worker = threading.Thread(target=lambda: result.append(self.request("refresh")))
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.backend.close()
+        finally:
+            release.set()
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result[0]["code"], "OPERATION_CANCELLED")
+        self.assertEqual(self.backend.state()["networkContext"], "unknown")
+        self.assertFalse(self.backend.state()["refreshing"])
+
+    def test_logout_requires_confirmation_and_persists_pause_before_request(self) -> None:
+        self.service.logout.return_value = AuthResult(AuthOutcome.SUCCEEDED, "dorm")
+        self.assertEqual(self.request("logout")["code"], "INVALID_REQUEST")
+        self.assertEqual(self.request("logout", confirmed=True)["code"], "PAUSE_FAILED")
+        self.service.logout.assert_not_called()
+        with patch(BACKEND + ".is_paused", return_value=True):
+            self.assertTrue(self.request("logout", confirmed=True)["success"])
+        self.assertEqual(self.service.method_calls[-2:], [call.pause(), call.logout("auto")])
+        self.assertTrue(self.backend.state()["paused"])
+
+    def authorize_force(self) -> None:
+        self.service.login.return_value = AuthResult(
+            AuthOutcome.BLOCKED, "dorm", error_code="AUTH_DEVICE_LIMIT",
+            online_device_count=3, online_device_limit=3,
         )
-        self.assertTrue(should_start_auto_login(False, full))
-        self.assertEqual(online_devices_label(3, 3), "3/3")
-        self.assertIn("上限", portal_session_label(full))
+        self.assertEqual(self.request("login")["code"], "AUTH_DEVICE_LIMIT")
 
-    def test_cancelled_device_limit_confirmation_sends_no_force_command(self):
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app.root = Mock()
-        app._append_output = Mock()
-        app._run_control_action = Mock()
-        with patch(
-            "apps.windows_desktop.szu_windows_desktop.messagebox.askyesno",
-            return_value=False,
-        ):
-            app._offer_force_login()
-        app._run_control_action.assert_not_called()
-        app._append_output.assert_called_once()
+    def test_force_is_unavailable_without_prior_login_or_explicit_confirmation(self) -> None:
+        self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "CONFIRMATION_REQUIRED")
+        self.authorize_force()
+        self.assertEqual(self.request("forceLogin", confirmed=False)["code"], "INVALID_REQUEST")
+        self.service.force_login.assert_not_called()
 
-    def test_confirmed_device_limit_confirmation_dispatches_once(self):
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app.root = Mock()
-        app._append_output = Mock()
-        app._run_control_action = Mock()
-        with patch(
-            "apps.windows_desktop.szu_windows_desktop.messagebox.askyesno",
-            return_value=True,
-        ):
-            app._offer_force_login()
-        app._run_control_action.assert_called_once_with(
-            ["force-login-now"], "强制切换到本机", timeout=100
-        )
+    def test_confirmed_force_runs_once_after_manual_device_limit(self) -> None:
+        self.authorize_force()
+        self.service.force_login.return_value = AuthResult(AuthOutcome.SUCCEEDED, "dorm")
+        self.assertTrue(self.request("forceLogin", confirmed=True)["success"])
+        self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "CONFIRMATION_REQUIRED")
+        self.service.force_login.assert_called_once_with("dorm")
+
+    def test_force_permit_expires_with_generation_deadline_or_later_status(self) -> None:
+        for invalidate in ("generation", "deadline", "status"):
+            with self.subTest(invalidate=invalidate):
+                self.authorize_force()
+                if invalidate == "generation":
+                    self.service.generation += 1
+                elif invalidate == "deadline":
+                    self.now[0] += desktop.FORCE_APPROVAL_SECONDS + 1
+                else:
+                    self.service.status.return_value = snapshot(generation=self.service.generation)
+                    self.request("refresh")
+                self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "CONFIRMATION_REQUIRED")
+        self.service.force_login.assert_not_called()
+
+    def test_settings_and_account_changes_preserve_device_data_privacy(self) -> None:
+        self.assertTrue(self.request("setAccount", provider="dorm", account="10000008")["success"])
+        self.assertTrue(self.request("setProvider", provider="teaching", enabled=True)["success"])
+        config = load_config(self.config_path)
+        self.assertEqual(config["user"]["username"], "10000008")
+        state = self.backend.state()
+        self.assertTrue(state["providers"]["teaching"]["enabled"])
+        self.assertEqual(state["providers"]["dorm"]["account"], "1***8")
+        self.assertNotIn("10000008", json.dumps(state))
+        self.assertEqual(self.service.network_changed.call_count, 2)
+
+    def test_keeps_password_inside_credential_operation_and_sanitizes_failure(self) -> None:
+        self.request("setAccount", provider="dorm", account="10000008")
+        value = "synthetic-example"
+        with patch(BACKEND + ".set_provider_password") as write:
+            self.assertTrue(self.request("setPassword", provider="dorm", password=value)["success"])
+            self.assertEqual(write.call_args.args[1:], ("dorm", value))
+            write.side_effect = RuntimeError(value)
+            failure = self.request("setPassword", provider="dorm", password=value)
+        self.assertEqual(failure["code"], "INTERNAL_ERROR")
+        self.assertNotIn(value, str(self.backend.state()))
+        self.assertNotIn(value, str(self.fake_log.mock_calls))
+        self.assertNotIn(value, self.config_path.read_text(encoding="utf-8"))
+
+    def test_invalid_types_and_extra_args_are_rejected(self) -> None:
+        invalid = [
+            ("setProvider", {"provider": "auto", "enabled": True}),
+            ("setStartup", {"enabled": 1}),
+            ("setPassword", {"provider": "dorm", "password": "bad\0input"}),
+            ("setAccount", {"provider": "teaching", "account": " \t "}),
+            ("openConfig", {"path": "untrusted.exe"}),
+            ("login", {"password": "not-supported"}),
+        ]
+        for command, args in invalid:
+            with self.subTest(command=command):
+                self.assertEqual(self.backend.request(command, args)["code"], "INVALID_REQUEST")
+        self.assertEqual(self.service.method_calls, [])
+
+
+class DesktopSchedulerTests(unittest.TestCase):
+    def test_dorm_watchdog_checks_both_offline_and_portal_online(self) -> None:
+        self.assertTrue(desktop.should_start_auto_login(snapshot("dorm", "offline")))
+        self.assertTrue(desktop.should_start_auto_login(snapshot("dorm", "online")))
+        self.assertTrue(desktop.should_start_auto_login(snapshot("dorm", "unknown")))
+        self.assertFalse(desktop.should_start_auto_login(snapshot("nonCampus", "offline")))
+        self.assertFalse(desktop.should_start_auto_login(snapshot("dorm", "offline", paused=True)))
+
+    def test_full_device_budget_allows_credential_free_recovery_check(self) -> None:
+        self.assertTrue(desktop.should_start_auto_login(snapshot("dorm", "offline", 3)))
 
     def test_teaching_watchdog_requires_one_verified_enabled_provider(self) -> None:
-        teaching = DesktopStatusResult(
-            False,
-            NetworkStatus(False, False),
-            environment_label="teaching",
-            auto_login_available=True,
-            portal_session_state="offline",
-            teaching_enabled=True,
-            teaching_session_state="offline",
-            auto_login_provider="teaching",
-        )
-        ambiguous = DesktopStatusResult(
-            False,
-            NetworkStatus(False, False),
-            environment_label="ambiguous",
-            auto_login_available=False,
-            portal_session_state="offline",
-            auto_login_provider=None,
-        )
-        self.assertTrue(should_start_auto_login(False, teaching))
-        self.assertFalse(should_start_auto_login(False, ambiguous))
+        self.assertTrue(desktop.should_start_auto_login(snapshot("teaching", "offline")))
+        self.assertFalse(desktop.should_start_auto_login(snapshot("teaching", "online")))
+        self.assertFalse(desktop.should_start_auto_login(snapshot("ambiguous", "offline")))
+        status = snapshot("teaching", "offline")
+        status["providers"]["teaching"]["enabled"] = False
+        self.assertFalse(desktop.should_start_auto_login(status))
 
     def test_offline_transition_can_open_one_immediate_attempt(self) -> None:
         now = [100.0]
-        schedule = AutoLoginBackoff((120, 300), 60, clock=lambda: now[0])
+        schedule = desktop.AutoLoginBackoff((120, 300), 60, clock=lambda: now[0])
         self.assertFalse(schedule.consume_if_due())
-
         schedule.allow_immediate_attempt()
-
         self.assertTrue(schedule.consume_if_due())
         self.assertFalse(schedule.consume_if_due())
 
     def test_failure_backoff_uses_two_then_five_minutes_and_success_returns_to_thirty_seconds(self) -> None:
         now = [100.0]
-        schedule = AutoLoginBackoff((120, 300, 600, 900), 0, clock=lambda: now[0])
-
+        schedule = desktop.AutoLoginBackoff((120, 300, 600, 900), 0, clock=lambda: now[0])
         self.assertTrue(schedule.consume_if_due())
         schedule.record_failure()
         self.assertEqual(schedule.current_interval_seconds, 120)
@@ -280,125 +346,58 @@ class WindowsAppLifecycleTests(unittest.TestCase):
         self.assertTrue(schedule.consume_if_due())
         schedule.record_failure()
         self.assertEqual(schedule.current_interval_seconds, 300)
-
         schedule.record_success()
         self.assertEqual(schedule.current_interval_seconds, 30)
 
-    @unittest.skipUnless(os.environ.get("SZU_RUN_TK_SMOKE") == "1", "需要真实 Tk 桌面会话")
-    def test_ui_builds_with_two_tabs_and_dynamic_startup_button(self) -> None:
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-            app.root = root
-            app._status_vars = {}
-            app._command_buttons = []
 
-            app._build_ui()
-            root.update_idletasks()
+class WindowsDesktopEntryTests(unittest.TestCase):
+    def test_frozen_self_test_checks_embedded_config_without_network(self) -> None:
+        self.assertEqual(entry.run_frozen_self_test(), 0)
 
-            self.assertEqual(len(app.notebook.tabs()), 2)
-            self.assertIn(app.startup_button.cget("text"), ("安装开机自启", "卸载开机自启"))
-            self.assertEqual(app.open_diagnostics_button.cget("text"), "诊断与日志")
-            self.assertIn("dorm_account", app._status_vars)
-            self.assertIn("teaching_account", app._status_vars)
-        finally:
-            root.destroy()
+    def test_control_dispatch_remains_available(self) -> None:
+        with patch("src.szu_netlogin.control.main", return_value=4) as control:
+            self.assertEqual(entry.main([entry.CONTROL_DISPATCH_ARG, "status"]), 4)
+            control.assert_called_once_with(["status"])
 
-    def test_stale_status_result_is_ignored_after_probe_is_disabled(self) -> None:
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app._closing = False
-        app._network_probe_enabled = False
-        app._messages = Queue()
-        app._messages.put(
-            (
-                "status",
-                DesktopStatusResult(False, NetworkStatus(True, True), network_probe_enabled=True),
-            )
-        )
-        app.logger = Mock()
-        app.root = Mock()
-        app.root.after.return_value = "drain-id"
-        app._apply_status_result = Mock()
+    def test_offline_review_aliases_run_without_a_live_backend(self) -> None:
+        snapshots = []
 
-        app._drain_messages()
+        def fake_window(request, *, mode):
+            self.assertEqual(mode, "review")
+            snapshots.append(request("state", {}))
+            self.assertTrue(request("setStartup", {"enabled": True})["success"])
+            self.assertTrue(request("setPassword", {"provider": "dorm", "password": "synthetic"})["success"])
+            self.assertTrue(request("openLog", {})["success"])
+            return 0
 
-        app._apply_status_result.assert_not_called()
-        self.assertEqual(app._drain_after_id, "drain-id")
+        mock_host = SimpleNamespace(run_window=fake_window)
+        with (
+            patch.dict(sys.modules, {"apps.windows_desktop.webview_host": mock_host}),
+            patch(BACKEND + ".get_process_service") as service,
+            patch(BACKEND + ".set_windows_startup_enabled") as startup,
+            patch(BACKEND + ".set_provider_password") as password,
+            patch(BACKEND + ".open_path_with_default_app") as opener,
+        ):
+            self.assertEqual(entry.main(["--ui-review"]), 0)
+            self.assertEqual(entry.main(["--offline-ui-review"]), 0)
+        for mock in (service, startup, password, opener):
+            mock.assert_not_called()
+        self.assertEqual(len(snapshots), 2)
+        self.assertTrue(all(state["startupEnabled"] is False for state in snapshots))
 
-    def test_background_auto_login_does_not_disable_manual_buttons(self) -> None:
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app._command_lock = threading.Lock()
-        app._command_in_progress = False
-        app._set_command_buttons_enabled = Mock()
-        app._append_output = Mock()
-
-        self.assertTrue(app._begin_command("后台自动检查", show_dialog=False))
-
-        app._set_command_buttons_enabled.assert_not_called()
-
-    def test_refresh_error_schedules_retry(self) -> None:
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app._closing = False
-        app._messages = Queue()
-        app._messages.put(("error", ("刷新状态失败", RuntimeError("offline"), "trace")))
-        app.logger = Mock()
-        app.root = Mock()
-        app.root.after.return_value = "drain-id"
-        app.header_state_var = Mock()
-        app._append_output = Mock()
-        app._schedule_next_status_refresh = Mock()
-
-        app._drain_messages()
-
-        app._schedule_next_status_refresh.assert_called_once_with()
-        app.header_state_var.set.assert_called_once_with("状态刷新失败，将自动重试")
-
-    def test_close_cancels_process_callbacks_and_window(self) -> None:
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app._closing = False
-        app._network_probe_enabled = True
-        app._status_after_id = "status"
-        app._drain_after_id = "drain"
-        app._watchdog_after_id = "watchdog"
-        app._cancel_active_control_process = Mock()
-        app.service = Mock()
-        app.root = Mock()
-
-        app._close()
-
-        self.assertTrue(app._closing)
-        self.assertFalse(app._network_probe_enabled)
-        app._cancel_active_control_process.assert_called_once_with()
-        app.service.cancel_pending_operations.assert_called_once_with()
-        self.assertEqual(
-            [call.args[0] for call in app.root.after_cancel.call_args_list],
-            ["status", "drain", "watchdog"],
-        )
-        app.root.destroy.assert_called_once_with()
-
-    def test_cancel_active_process_terminates_running_process(self) -> None:
-        app = SzuDormWindowsApp.__new__(SzuDormWindowsApp)
-        app.logger = Mock()
-        app._active_process_lock = threading.Lock()
-        app._active_process = Mock()
-        app._active_process.poll.return_value = None
-        app._terminate_process = Mock()
-
-        app._cancel_active_control_process()
-
-        app._terminate_process.assert_called_once_with(app._active_process)
-
-
-class WindowsFallbackConfigTests(unittest.TestCase):
-    def test_embedded_config_matches_current_schema(self) -> None:
-        config = _parse_yaml(DEFAULT_CONFIG_TEMPLATE)
+    def test_fallback_config_matches_schema(self) -> None:
+        config = _parse_yaml(desktop.DEFAULT_CONFIG_TEMPLATE)
         config["user"]["username"] = "12345678"
-
         validate_config(config)
-
         self.assertEqual(config["network"]["campus_source_networks"], ["172.16.0.0/12"])
         self.assertNotIn("campus_source_cidrs", config["network"])
+
+    def test_config_initialization_does_not_overwrite_existing_user_file(self) -> None:
+        with TemporaryDirectory() as temp:
+            target = Path(temp) / "config.yaml"
+            target.write_text("existing", encoding="utf-8")
+            desktop.create_config_from_example(target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "existing")
 
 
 if __name__ == "__main__":

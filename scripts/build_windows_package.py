@@ -16,9 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
-    from .verify_windows_package import verify_executable, verify_release, verify_source
+    from .verify_windows_package import verify_executable, verify_frozen_assets, verify_release, verify_source
 except ImportError:  # Direct script execution keeps the scripts directory on sys.path.
-    from verify_windows_package import verify_executable, verify_release, verify_source
+    from verify_windows_package import verify_executable, verify_frozen_assets, verify_release, verify_source
 
 
 DEFAULT_VERSION = "2.0.0"
@@ -138,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     if not failures:
+        failures += verify_frozen_assets(executable, gui=True)
+        failures += verify_frozen_assets(cli_executable, gui=False)
+    if not failures:
         failures += verify_frozen_self_test(executable)
         failures += verify_frozen_self_test(cli_executable)
     if failures:
@@ -168,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         ("CHANGELOG.md", "CHANGELOG.txt"),
         ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.txt"),
         ("rust/core/THIRD_PARTY_LICENSES.txt", "RUST-THIRD-PARTY-LICENSES.txt"),
+        ("rust/windows-webview/THIRD_PARTY_LICENSES.txt", "WEBVIEW-THIRD-PARTY-LICENSES.txt"),
     ):
         shutil.copy2(root / source, package_root / destination)
     write_utf8_lf(
@@ -177,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         + (f"-{release_label}" if release_label else "")
         + "\n\n"
         + "GUI: double-click SZU Campus Network.exe. Python is bundled.\n"
+        + "The GUI requires Microsoft Edge WebView2 Evergreen Runtime.\n"
+        + "Runtime download: https://developer.microsoft.com/microsoft-edge/webview2/\n"
         + "JSON CLI: szu-campus-netctl.exe --json reads one JSON object from stdin.\n"
         + "The CLI never accepts passwords in arguments, stdin, environment, or config.\n"
         + "Dorm and Teaching providers are independently controlled; Teaching defaults off.\n"
@@ -204,6 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         "product": "SZU Campus Network",
         "platform": "Windows",
         "architecture": args.architecture,
+        "guiRuntime": "Microsoft Edge WebView2 Evergreen",
         "version": args.version,
         "releaseLabel": release_label or None,
         "releaseChannel": "prerelease" if release_label else "stable-candidate",

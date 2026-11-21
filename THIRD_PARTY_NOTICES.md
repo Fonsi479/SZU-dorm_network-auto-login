@@ -25,3 +25,6 @@ The generated SBOM records the resolved versions used for a release. A maintaine
 
 The shared Rust library includes the dependencies in `rust/core/Cargo.lock`.
 The crate license texts are collected in `rust/core/THIRD_PARTY_LICENSES.txt`.
+
+The Windows GUI links the WebView2 loader and Rust bindings listed in
+`rust/windows-webview/THIRD_PARTY_LICENSES.txt`. TypeScript is used during the UI build.

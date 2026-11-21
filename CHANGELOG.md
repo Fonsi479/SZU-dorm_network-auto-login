@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Windows 2.0.0-beta.2
+
+- The Windows overview, account settings and diagnostics now use a local TypeScript interface with light and dark themes.
+- The GUI uses Microsoft Edge WebView2 Evergreen Runtime. The JSON CLI can run independently of WebView2.
+
 ## 2.0.0-beta.1 - 2026-07-28
 
 ### Added
