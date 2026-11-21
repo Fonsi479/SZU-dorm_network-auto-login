@@ -55,11 +55,15 @@ public actor CampusProductController {
     private let pauseStore: PauseStore
     private let directEgressProbe: any CampusDirectEgressProbing
     private let automaticCredentialAuthorization: (@Sendable () async -> Bool)?
+    private let legacyConfigurationUpdater: (@Sendable (AppConfiguration) -> Void)?
     private var configuration: CampusProductConfiguration
     private var generation: UInt64
     private var latestDetection: CampusDetection?
     private var latestStatus: CampusCoordinatorStatus?
     private var lastResult: ProviderAuthResult?
+    private var statusRefreshInProgress = false
+    private var statusRefreshWaiters: [CheckedContinuation<Void, Never>] = []
+    private var automaticRecoveryClaimed = false
 
     public init(
         detector: CampusEnvironmentDetecting,
@@ -69,6 +73,7 @@ public actor CampusProductController {
         configuration: CampusProductConfiguration,
         directEgressProbe: (any CampusDirectEgressProbing)? = nil,
         automaticCredentialAuthorization: (@Sendable () async -> Bool)? = nil,
+        legacyConfigurationUpdater: (@Sendable (AppConfiguration) -> Void)? = nil,
         generation: UInt64 = 0
     ) {
         self.detector = detector
@@ -78,6 +83,7 @@ public actor CampusProductController {
         self.configuration = configuration
         self.directEgressProbe = directEgressProbe ?? UnavailableCampusDirectEgressProbe()
         self.automaticCredentialAuthorization = automaticCredentialAuthorization
+        self.legacyConfigurationUpdater = legacyConfigurationUpdater
         self.generation = generation
     }
 
@@ -87,6 +93,11 @@ public actor CampusProductController {
 
     @discardableResult
     public func refresh() async -> CampusProductSnapshot {
+        guard !statusRefreshInProgress, !automaticRecoveryClaimed else {
+            return snapshot()
+        }
+        statusRefreshInProgress = true
+        defer { finishStatusRefresh() }
         let detection = await detector.detect(
             generation: generation,
             configuration: configuration
@@ -95,8 +106,8 @@ public actor CampusProductController {
         let refreshed = await coordinator.status(
             context: detection.context,
             usernames: [
-                .dorm: configuration.dorm.accountLabel,
-                .teaching: configuration.teaching.accountLabel,
+                .dorm: configuration.accountLabel(for: .dorm),
+                .teaching: configuration.accountLabel(for: .teaching),
             ]
         )
         guard detection.context.generation == generation else { return snapshot() }
@@ -107,6 +118,9 @@ public actor CampusProductController {
         }
         latestDetection = detection
         latestStatus = refreshed
+        if refreshed.errorCode == nil {
+            lastResult = nil
+        }
         return snapshot()
     }
 
@@ -114,6 +128,19 @@ public actor CampusProductController {
         requestedProvider: CampusProviderID? = nil,
         automatic: Bool = false
     ) async -> ProviderAuthResult {
+        if let requestedProvider {
+            guard configuration.settings(for: requestedProvider).enabled else {
+                let result = ProviderAuthResult.blocked(requestedProvider, "PROVIDER_DISABLED")
+                lastResult = result
+                return result
+            }
+            guard !configuration.accountLabel(for: requestedProvider)
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                let result = ProviderAuthResult.blocked(requestedProvider, "CFG_INVALID")
+                lastResult = result
+                return result
+            }
+        }
         if automatic, pauseStore.isPaused {
             return .blocked(.dorm, "PROVIDER_DISABLED")
         }
@@ -134,8 +161,8 @@ public actor CampusProductController {
             lastResult = result
             return result
         }
-        let account = configuration.settings(for: providerID).accountLabel
-        guard !account.isEmpty else {
+        let account = configuration.accountLabel(for: providerID)
+        guard !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             let result = ProviderAuthResult.blocked(providerID, "CFG_INVALID")
             lastResult = result
             return result
@@ -147,22 +174,7 @@ public actor CampusProductController {
             automatic: automatic,
             credentialAuthorization: automatic ? automaticCredentialAuthorization : nil
         )
-        lastResult = result
-        if result.sessionState != .unknown {
-            latestStatus = CampusCoordinatorStatus(
-                providerID: result.providerID,
-                session: ProviderSessionResult(
-                    state: result.sessionState,
-                    accountMatch: result.accountMatch,
-                    clientIP: result.clientIP,
-                    onlineDeviceCount: result.onlineDeviceCount,
-                    onlineDeviceLimit: result.onlineDeviceLimit,
-                    errorCode: result.errorCode,
-                    retryable: result.retryable
-                ),
-                errorCode: result.errorCode
-            )
-        }
+        record(result)
         return result
     }
 
@@ -170,6 +182,20 @@ public actor CampusProductController {
     /// attempted first. Only an online/unknown Dorm result is followed by a
     /// source-bound external probe and the exact-online-record recovery gate.
     public func recoverAutomatically() async -> ProviderAuthResult {
+        guard !automaticRecoveryClaimed else {
+            return .blocked(.dorm, "OPERATION_IN_PROGRESS")
+        }
+        automaticRecoveryClaimed = true
+        defer { automaticRecoveryClaimed = false }
+        await waitForStatusRefreshToFinish()
+        guard !Task.isCancelled else {
+            return ProviderAuthResult(
+                outcome: .cancelled,
+                providerID: .dorm,
+                errorCode: "OPERATION_CANCELLED"
+            )
+        }
+
         let initial = await login(requestedProvider: nil, automatic: true)
         guard let detection = latestDetection else { return initial }
         var evidence: [String: Any] = [
@@ -205,70 +231,54 @@ public actor CampusProductController {
         return recovered
     }
 
-    /// Explicitly replace another Dorm session after the caller has shown a
-    /// confirmation warning.  The coordinator still re-probes the environment
-    /// and re-reads the online list; this method only permits the single,
-    /// confirmed Dorm 3/3 device-limit gate to be bypassed.  It is deliberately
-    /// separate from `login` so automatic login can never invoke it.
+    private func waitForStatusRefreshToFinish() async {
+        guard statusRefreshInProgress else { return }
+        await withCheckedContinuation { continuation in
+            statusRefreshWaiters.append(continuation)
+        }
+    }
+
+    private func finishStatusRefresh() {
+        statusRefreshInProgress = false
+        let waiters = statusRefreshWaiters
+        statusRefreshWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    /// Accept the legacy spelling while following the ordinary manual login path.
     public func forceLogin(
         requestedProvider: CampusProviderID? = nil
     ) async -> ProviderAuthResult {
+        guard requestedProvider != .teaching else {
+            return .blocked(.teaching, "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED")
+        }
+        return await login(requestedProvider: .dorm)
+    }
+
+    public func logout(providerID: CampusProviderID) async -> ProviderAuthResult {
+        if providerID == .teaching {
+            do {
+                try pauseStore.pause()
+            } catch {
+                let result = ProviderAuthResult.blocked(providerID, "INTERNAL_ERROR")
+                lastResult = result
+                return result
+            }
+        }
         let detection = await detector.detect(
             generation: generation,
             configuration: configuration
         )
         latestDetection = detection
-        guard detection.category == .dorm else {
-            let provider: CampusProviderID = detection.category == .teaching
-                ? .teaching : (requestedProvider ?? .dorm)
-            let code = detection.category == .teaching
-                ? "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED"
-                : (detection.category == .ambiguous ? "ENV_AMBIGUOUS" : "ENV_NON_CAMPUS")
-            let result = ProviderAuthResult.blocked(provider, code)
-            lastResult = result
-            return result
-        }
-        guard requestedProvider == nil || requestedProvider == .dorm else {
-            let result = ProviderAuthResult.blocked(
-                requestedProvider ?? .dorm,
-                "ENV_AMBIGUOUS"
-            )
-            lastResult = result
-            return result
-        }
-        let account = configuration.dorm.accountLabel
-        guard !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            let result = ProviderAuthResult.blocked(.dorm, "CFG_INVALID")
-            lastResult = result
-            return result
-        }
-        let result = await coordinator.forceLogin(
-            context: detection.context,
-            username: account,
-            requestedProvider: .dorm
-        )
-        record(result)
-        return result
-    }
-
-    public func logout(providerID: CampusProviderID) async -> ProviderAuthResult {
-        let detection: CampusDetection
-        if let latestDetection {
-            detection = latestDetection
-        } else {
-            detection = await detector.detect(
-                generation: generation,
-                configuration: configuration
-            )
-        }
-        latestDetection = detection
-        let account = configuration.settings(for: providerID).accountLabel
+        let account = configuration.accountLabel(for: providerID)
         let result = await coordinator.logout(
             context: detection.context,
             username: account,
             providerID: providerID
         )
-        lastResult = result
+        record(result)
         return result
     }
 
@@ -276,6 +286,7 @@ public actor CampusProductController {
         generation &+= 1
         latestDetection = nil
         latestStatus = nil
+        lastResult = nil
         await coordinator.networkChanged(to: generation)
     }
 
@@ -283,8 +294,22 @@ public actor CampusProductController {
         try settingsStore.save(configuration)
         self.configuration = configuration
         await coordinator.updateSettings(configuration.coordinatorSettings)
+        await coordinator.clearSafetyState()
         latestDetection = nil
         latestStatus = nil
+        lastResult = nil
+    }
+
+    public func updateLegacyConfiguration(_ legacy: AppConfiguration) {
+        legacyConfigurationUpdater?(legacy)
+        latestDetection = nil
+        latestStatus = nil
+        lastResult = nil
+    }
+
+    public func clearSafetyState(for providerID: CampusProviderID? = nil) async {
+        await coordinator.clearSafetyState(for: providerID)
+        lastResult = nil
     }
 
     public func pause() throws {
@@ -312,7 +337,7 @@ public actor CampusProductController {
             automaticEnabled: configuration.automaticEnabled && !pauseStore.isPaused,
             dorm: CampusProviderProductStatus(
                 enabled: configuration.dorm.enabled,
-                accountLabel: Self.maskedAccount(configuration.dorm.accountLabel),
+                accountLabel: Self.maskedAccount(configuration.accountLabel(for: .dorm)),
                 lifecycle: selectedProvider == .dorm ? selectedLifecycle : "idle",
                 errorCode: selectedProvider == .dorm
                     ? latestStatus?.errorCode
@@ -320,19 +345,16 @@ public actor CampusProductController {
             ),
             teaching: CampusProviderProductStatus(
                 enabled: configuration.teaching.enabled,
-                accountLabel: Self.maskedAccount(configuration.teaching.accountLabel),
+                accountLabel: Self.maskedAccount(configuration.accountLabel(for: .teaching)),
                 lifecycle: selectedProvider == .teaching ? selectedLifecycle : "idle",
                 errorCode: selectedProvider == .teaching
                     ? latestStatus?.errorCode
                     : (lastResult?.providerID == .teaching ? lastResult?.errorCode : nil)
             ),
-            onlineDeviceCount: latestStatus?.session?.onlineDeviceCount
-                ?? lastResult?.onlineDeviceCount,
-            onlineDeviceLimit: latestStatus?.session?.onlineDeviceLimit
-                ?? lastResult?.onlineDeviceLimit,
+            onlineDeviceCount: latestStatus?.session?.onlineDeviceCount,
+            onlineDeviceLimit: latestStatus?.session?.onlineDeviceLimit,
             lastErrorCode: latestDetection?.errorCode
-                ?? latestStatus?.errorCode
-                ?? lastResult?.errorCode
+                ?? (latestStatus != nil ? latestStatus?.errorCode : lastResult?.errorCode)
         )
     }
 
@@ -384,8 +406,9 @@ public enum CampusProductRuntime {
             settingsStore: settingsStore,
             accessMode: credentialAccessMode
         )
+        let legacyBox = LegacyConfigurationBox(legacy)
         let dorm = DormDrCOMProvider(
-            client: DrCOMClient(configuration: legacy, logger: logger)
+            client: DrCOMClient(configurationProvider: { legacyBox.current }, logger: logger)
         )
         let teaching = TeachingSRunProvider(transport: SRunHTTPTransport())
         let coordinator = CampusNetworkCoordinator(
@@ -395,7 +418,7 @@ public enum CampusProductRuntime {
             authenticationLockURL: paths.authenticationLockFile
         )
         let detector = CampusEnvironmentDetector(
-            legacyConfiguration: legacy
+            legacyConfigurationProvider: { legacyBox.current }
         )
         return CampusProductController(
             detector: detector,
@@ -409,10 +432,30 @@ public enum CampusProductRuntime {
             ),
             configuration: settings,
             directEgressProbe: CampusDirectEgressProbe(
-                configuration: legacy,
+                configurationProvider: { legacyBox.current },
                 logger: logger
             ),
-            automaticCredentialAuthorization: automaticCredentialAuthorization
+            automaticCredentialAuthorization: automaticCredentialAuthorization,
+            legacyConfigurationUpdater: { legacyBox.update($0) }
         )
+    }
+}
+
+private final class LegacyConfigurationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: AppConfiguration
+
+    init(_ value: AppConfiguration) { self.value = value }
+
+    var current: AppConfiguration {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func update(_ newValue: AppConfiguration) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
     }
 }

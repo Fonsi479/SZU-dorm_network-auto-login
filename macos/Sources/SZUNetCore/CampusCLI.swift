@@ -177,10 +177,6 @@ public protocol CampusCLIHandling: Sendable {
 }
 
 public enum CampusCLIProcessor {
-    private static let allowedFields: Set<String> = [
-        "schemaVersion", "requestId", "command", "provider", "interactive", "timeoutSeconds",
-    ]
-
     public static func process(_ data: Data, handler: CampusCLIHandling) async -> CampusCLIResponse {
         guard let raw = try? JSONSerialization.jsonObject(with: data),
               let object = raw as? [String: Any] else {
@@ -188,31 +184,28 @@ public enum CampusCLIProcessor {
         }
         let suppliedRequestID = object["requestId"] as? String
         let requestID = suppliedRequestID ?? "invalid-request"
-        guard !containsSecretField(object) else {
-            return .blocked(requestId: requestID, code: "CFG_INVALID")
+        var normalizedObject = object
+        if (normalizedObject["command"] as? String) == "openSettings" {
+            normalizedObject["command"] = "open-settings"
         }
-        guard Set(object.keys).isSubset(of: allowedFields),
-              let schemaVersion = object["schemaVersion"] as? Int,
-              schemaVersion == 1,
-              let suppliedRequestID,
-              (1...128).contains(suppliedRequestID.count),
-              let rawCommand = object["command"] as? String,
+        guard let validation = try? CampusRust.call("cli.validate_request", ["request": normalizedObject]),
+              validation["valid"] as? Bool == true,
+              let validatedID = validation["requestId"] as? String,
+              let rawCommand = validation["command"] as? String,
               let command = command(rawCommand),
-              let provider = CampusCLIProvider(
-                rawValue: object["provider"] as? String ?? CampusCLIProvider.auto.rawValue
-              ),
-              let interactive = optionalBool(object, key: "interactive", defaultValue: false),
-              let timeoutSeconds = optionalInt(object, key: "timeoutSeconds", defaultValue: 15),
-              (1...120).contains(timeoutSeconds) else {
+              let rawProvider = validation["provider"] as? String,
+              let provider = CampusCLIProvider(rawValue: rawProvider),
+              let interactive = validation["interactive"] as? Bool,
+              let timeoutNumber = validation["timeoutSeconds"] as? NSNumber else {
             return .blocked(requestId: requestID, code: "CFG_INVALID")
         }
         let request = CampusCLIRequest(
-            schemaVersion: schemaVersion,
-            requestId: requestID,
+            schemaVersion: 1,
+            requestId: validatedID,
             command: command,
             provider: provider,
             interactive: interactive,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutNumber.intValue
         )
         return await withTaskGroup(of: CampusCLIResponse.self) { group in
             group.addTask { await handler.handle(request) }
@@ -269,40 +262,5 @@ public enum CampusCLIProcessor {
     private static func command(_ rawValue: String) -> CampusCLICommand? {
         if rawValue == "openSettings" { return .openSettings }
         return CampusCLICommand(rawValue: rawValue)
-    }
-
-    private static func optionalBool(
-        _ object: [String: Any],
-        key: String,
-        defaultValue: Bool
-    ) -> Bool? {
-        guard let value = object[key] else { return defaultValue }
-        return value as? Bool
-    }
-
-    private static func optionalInt(
-        _ object: [String: Any],
-        key: String,
-        defaultValue: Int
-    ) -> Int? {
-        guard let value = object[key] else { return defaultValue }
-        guard !(value is Bool) else { return nil }
-        return value as? Int
-    }
-
-    private static func containsSecretField(_ value: Any) -> Bool {
-        if let dictionary = value as? [String: Any] {
-            for (key, child) in dictionary {
-                let normalized = key.lowercased().replacingOccurrences(of: "_", with: "")
-                if ["password", "secret", "token", "cookie", "authorization", "credentialvalue"]
-                    .contains(where: normalized.contains) {
-                    return true
-                }
-                if containsSecretField(child) { return true }
-            }
-        } else if let array = value as? [Any] {
-            return array.contains(where: containsSecretField)
-        }
-        return false
     }
 }

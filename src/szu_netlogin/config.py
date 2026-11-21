@@ -58,9 +58,11 @@ _PORTAL_ENDPOINT_PATHS = {
     "logout_url": ("/eportal/portal/logout",),
     "logout_page_url": ("/a79.htm",),
     "unbind_url": ("/eportal/portal/mac/unbind",),
+    "err_code_url": ("/eportal/portal/err_code",),
     "portal_api_url": ("/eportal/portal/",),
     "status_url": ("/drcom/chkstatus",),
 }
+_PORT_80_OR_801_FIELDS = frozenset({"logout_page_url", "status_url"})
 
 
 def normalize_gateway_host(value: str) -> str:
@@ -132,6 +134,12 @@ def validate_portal_endpoint(
         if colon >= 0:
             authority_port = parsed.netloc[colon:]
     canonical_port = f":{DEFAULT_DORM_GATEWAY_PORT}"
+    if field_name in _PORT_80_OR_801_FIELDS:
+        valid_port = (port is None and authority_port == "") or (
+            port == DEFAULT_DORM_GATEWAY_PORT and authority_port == canonical_port
+        )
+    else:
+        valid_port = port == DEFAULT_DORM_GATEWAY_PORT and authority_port == canonical_port
 
     if (
         parsed.scheme.lower() != "http"
@@ -141,8 +149,7 @@ def validate_portal_endpoint(
         or "@" in parsed.netloc
         or parsed.query
         or parsed.fragment
-        or port != DEFAULT_DORM_GATEWAY_PORT
-        or authority_port != canonical_port
+        or not valid_port
         or field_name not in _PORTAL_ENDPOINT_PATHS
         or parsed.path not in _PORTAL_ENDPOINT_PATHS[field_name]
         or not parsed.path.startswith("/")
@@ -160,9 +167,12 @@ def validate_portal_endpoint(
     if host not in gateway_hosts(config):
         raise ConfigError(f"auth.{field_name} 地址必须绑定已配置的宿舍网关主机。")
 
-    origin = (parsed.scheme.lower(), host, port)
-    if expected_origin is not None and origin != expected_origin:
-        raise ConfigError(f"auth.{field_name} 地址不得跨主机、端口或协议。")
+    if expected_origin is not None:
+        if field_name in _PORT_80_OR_801_FIELDS:
+            if (parsed.scheme.lower(), host) != (expected_origin[0], expected_origin[1]):
+                raise ConfigError(f"auth.{field_name} 地址不得跨主机或协议。")
+        elif (parsed.scheme.lower(), host, port) != expected_origin:
+            raise ConfigError(f"auth.{field_name} 地址不得跨主机、端口或协议。")
     return parsed
 
 
@@ -228,7 +238,15 @@ def validate_config(config: dict[str, Any]) -> None:
     if isinstance(auth["timeout_seconds"], bool) or timeout_seconds <= 0 or not timeout_seconds.is_integer():
         raise ConfigError("auth.timeout_seconds 必须是正整数。")
 
-    if user.get("username") in (None, "", "你的校园卡号，不要写密码"):
+    dorm_provider = provider_configuration(config, "dorm")
+    teaching_provider = provider_configuration(config, "teaching")
+    placeholder_values = (None, "", "你的校园卡号，不要写密码")
+    has_teaching_only_account = (
+        not dorm_provider["enabled"]
+        and teaching_provider["enabled"]
+        and teaching_provider["account_label"] not in placeholder_values
+    )
+    if user.get("username") in placeholder_values and not has_teaching_only_account:
         raise ConfigError("请在 config.yaml 的 user.username 填写校园卡号。")
 
     if not isinstance(network.get("test_urls"), list) or not network["test_urls"]:

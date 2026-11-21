@@ -45,7 +45,7 @@ extension MenuBarController {
         do {
             let configuration = try model.coordinator.currentConfiguration()
             _ = try configuration.validatedForLogin()
-            let credential = model.passwordSaved ? "已保存" : "未保存"
+            let credential = model.passwordSaved ? "本次已更新" : "按需从钥匙串读取"
             let detail = "Swift 核心：正常\n配置：正常\n钥匙串密码：\(credential)\nPython 依赖：不需要"
             let alert = NSAlert()
             alert.messageText = "原生自检完成"
@@ -63,6 +63,15 @@ extension MenuBarController {
     }
 
     func present(result: LoginActionResult, showAlert: Bool) {
+        if showAlert, result.reason == "CRED_MISSING" {
+            let provider: CampusProviderID = model.campusSnapshot?.category == .teaching ? .teaching : .dorm
+            promptForPassword(
+                title: "缺少校园网密码，请先保存到钥匙串",
+                providerID: provider,
+                retryLoginAfterSave: true
+            )
+            return
+        }
         UserNotificationPresenter.post(title: result.title, body: result.detail)
         if showAlert {
             showError(title: result.title, detail: result.detail)

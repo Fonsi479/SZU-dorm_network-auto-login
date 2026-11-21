@@ -77,7 +77,7 @@ struct SharedStateTests {
         let fileMode = try permissions(file)
         let directoryMode = try permissions(file.deletingLastPathComponent())
 
-        #expect(configuration.probeIntervalSeconds == 30)
+        #expect(configuration.probeIntervalSeconds == 60)
         #expect(fileMode == 0o600)
         #expect(directoryMode == 0o700)
 
@@ -140,12 +140,16 @@ struct SharedStateTests {
         #expect(try permissions(paths.applicationSupportDirectory) == 0o700)
     }
 
-    @Test("shared credentials read shared first then copy a legacy value without deletion")
-    func progressiveCredentialMigration() async throws {
+    @Test("shared credentials migrate only the effective source without deletion", arguments: [CampusProviderID.dorm, .teaching])
+    func progressiveCredentialMigration(provider: CampusProviderID) async throws {
         let root = temporarySharedRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let settingsStore = CampusProviderSettingsStore(fileURL: root.appendingPathComponent("providers.json"))
         var configuration = CampusProductConfiguration.default
+        configuration.dorm.accountLabel = "label"
+        configuration.dorm.enabled = provider == .dorm
+        configuration.teaching.enabled = provider == .teaching
+        configuration.teachingUsesDormCredentials = provider == .teaching
         configuration.dorm.credentialReference = "student-ref"
         try settingsStore.save(configuration)
         let credentials = FakeAccessGroupCredentialStore()
@@ -162,7 +166,7 @@ struct SharedStateTests {
             )
         )
 
-        #expect(try await broker.openCredential(for: .dorm, username: "label") != nil)
+        #expect(try await broker.openCredential(for: provider, username: "label") != nil)
         let sharedKey = FakeCredentialKey(service: "szu-netlogin", account: "student-ref", group: "TEAM.shared")
         #expect(credentials.values[sharedKey] == "synthetic")
         #expect(credentials.deleted.isEmpty)
@@ -170,7 +174,7 @@ struct SharedStateTests {
             $0.service == "wrong-provider-service"
         })
         credentials.reads.removeAll()
-        #expect(try await broker.openCredential(for: .dorm, username: "label") != nil)
+        #expect(try await broker.openCredential(for: provider, username: "label") != nil)
         #expect(credentials.reads == [sharedKey])
     }
 }

@@ -56,16 +56,23 @@ final class PortalLogoutTransaction {
                 return LogoutResult(status: .unknown, reason: "internal_error")
             }
             let query: [String: String]
+            let nonce = String(Int.random(in: 500 ... 10_499))
             if type == "unbind" {
                 query = PortalRequestBuilder.unbind(
                     configuration: configuration, account: before.fact.account,
-                    fact: before.fact, jsVersion: version, stripISPSuffix: before.runtime.ispUnbindSuffix
+                    fact: before.fact, jsVersion: version, stripISPSuffix: before.runtime.ispUnbindSuffix,
+                    nonce: nonce
                 )
             } else if type == "local" {
-                query = ["callback": configuration.auth.logoutCallback.isEmpty ? "dr1004" : configuration.auth.logoutCallback]
+                query = [
+                    "callback": configuration.auth.logoutCallback.isEmpty ? "dr1004" : configuration.auth.logoutCallback,
+                    "v": nonce,
+                    "lang": "zh",
+                ]
             } else if step["body"] as? Bool == true {
                 query = PortalRequestBuilder.portalLogout(
-                    configuration: configuration, terminal: terminal, runtime: before.runtime
+                    configuration: configuration, terminal: terminal, runtime: before.runtime,
+                    nonce: nonce
                 )
             } else {
                 query = [:]

@@ -250,9 +250,7 @@ public actor SZUNETModule {
         await perform(.login, provider: provider, interactive: true)
     }
 
-    /// Explicitly acknowledged device-limit takeover.  The UI owns the
-    /// confirmation step; this method only dispatches the high-level command
-    /// after that confirmation has happened.
+    /// Compatibility command for older interactive Dorm login callers.
     public func forceLogin(provider: SZUNETCommandProvider = .auto) async -> SZUNETSnapshot {
         await perform(.forceLogin, provider: provider, interactive: true)
     }
@@ -311,7 +309,7 @@ public actor SZUNETModule {
                 command,
                 provider: provider,
                 interactive: interactive,
-                timeoutSeconds: command == .status ? 10 : 30
+                timeoutSeconds: command.timeoutForUserAction(provider: provider)
             )
         }
         activeTask = task

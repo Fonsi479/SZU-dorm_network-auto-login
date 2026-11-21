@@ -72,7 +72,7 @@ class LoginLockTests(unittest.TestCase):
         get_password.assert_not_called()
         client.login_with_result.assert_not_called()
 
-    def test_manual_login_full_device_budget_reads_zero_credentials(self) -> None:
+    def test_manual_login_full_device_budget_proceeds_when_offline(self) -> None:
         logger = Mock()
         config = {"user": {"username": "student-id"}, "network": {}}
         client = Mock()
@@ -81,7 +81,8 @@ class LoginLockTests(unittest.TestCase):
             matches=Mock(return_value=False),
             online_device_count=3,
         )
-        get_password = Mock()
+        client.login_with_result.return_value = Mock(status="success")
+        get_password = Mock(return_value="synthetic")
         with (
             patch(
                 "src.szu_netlogin.login.parse_args",
@@ -105,8 +106,8 @@ class LoginLockTests(unittest.TestCase):
             result = login.main()
 
         self.assertEqual(result, 0)
-        get_password.assert_not_called()
-        client.login_with_result.assert_not_called()
+        get_password.assert_called_once()
+        client.login_with_result.assert_called_once()
 
     def test_lock_contention_logs_skip_instead_of_login_failure(self) -> None:
         logger = Mock()

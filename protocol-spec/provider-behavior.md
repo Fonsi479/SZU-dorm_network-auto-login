@@ -25,8 +25,11 @@ not describe a live-campus acceptance result.
   preserve normal TLS/SNI verification, and block authentication redirects.
 - Treat login ACK as provisional. A matching online status is required for
   success. Already-online queries status; unknown status never starts login.
-- Teaching logout is disabled until a sanitized campus capture establishes its
-  endpoint and semantics.
+- The macOS embedded Teaching provider may send one manual logout request only
+  after verifying the current source route, client IP, and exact online account.
+  It pauses automatic recovery first, then requires an offline status readback
+  before reporting success. Unknown or mismatched sessions send no logout.
+  Other clients retain `SRUN_LOGOUT_DISABLED` until separately implemented.
 
 ## Scheduling
 

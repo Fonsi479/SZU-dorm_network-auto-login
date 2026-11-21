@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-const DORM_LIMIT: u64 = 3;
+const MIN_AUTO_AUTH_INTERVAL: f64 = 120.0;
 
 #[derive(Default, Deserialize, Serialize)]
 struct Machine {
@@ -16,7 +16,11 @@ struct Machine {
 struct History {
     failures: usize,
     until: Option<f64>,
+    #[serde(default)]
+    last_error_code: Option<String>,
     fatal: Option<String>,
+    #[serde(default)]
+    auto_not_before: Option<f64>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -84,7 +88,7 @@ struct Request {
     outcome: Option<String>,
     error_code: Option<String>,
     retryable: bool,
-    now: f64,
+    now: Option<f64>,
     jitter: f64,
 }
 
@@ -121,7 +125,9 @@ struct Session {
     #[serde(default)]
     account_conflict: bool,
     exact_online_record_present: Option<bool>,
+    #[allow(dead_code)]
     online_device_count: Option<u64>,
+    #[allow(dead_code)]
     online_device_limit: Option<u64>,
     error_code: Option<String>,
 }
@@ -164,12 +170,30 @@ pub(crate) fn dispatch(op: &str, args: &Value) -> Result<Value, String> {
             let generation = request.generation.ok_or("INVALID_COORDINATOR_INPUT")?;
             if generation != machine.generation {
                 machine.generation = generation;
-                machine.history.retain(|_, entry| {
-                    entry.failures = 0;
-                    entry.until = None;
-                    entry.fatal.is_some()
-                });
+                // Failure backoff, fatal fuses, and the automatic authentication
+                // pacing budget survive network/path churn so flapping interfaces
+                // cannot bypass rate limits or create login loops.
                 machine.state = State::Cancelled;
+            }
+            json!({"action": "ready"})
+        }
+        "clear_safety_state" => {
+            if let Some(provider) = request.provider.as_deref() {
+                machine.history.remove(provider);
+                match &machine.state {
+                    State::Fatal { provider: active, .. }
+                    | State::BackingOff { provider: active, .. }
+                        if active == provider =>
+                    {
+                        machine.state = State::Idle;
+                    }
+                    _ => {}
+                }
+            } else {
+                machine.history.clear();
+                if matches!(machine.state, State::Fatal { .. } | State::BackingOff { .. }) {
+                    machine.state = State::Idle;
+                }
             }
             json!({"action": "ready"})
         }
@@ -371,9 +395,6 @@ fn select(machine: &mut Machine, input: &Request) -> Value {
         return blocked(requested, "ENV_AMBIGUOUS");
     }
     if input.operation == Some(Operation::Logout) {
-        if provider == "teaching" {
-            return blocked(Some(provider), "SRUN_LOGOUT_DISABLED");
-        }
         machine.state = State::LoggingOut {
             provider: provider.to_owned(),
         };
@@ -389,13 +410,6 @@ fn select(machine: &mut Machine, input: &Request) -> Value {
                 code: code.clone(),
             };
             return blocked(Some(provider), code);
-        }
-        if let Some(until) = history.until.filter(|until| input.now < *until) {
-            machine.state = State::BackingOff {
-                provider: provider.to_owned(),
-                until,
-            };
-            return blocked(Some(provider), "PROVIDER_BACKING_OFF");
         }
     }
     machine.state = State::CheckingSession {
@@ -439,45 +453,52 @@ fn session(machine: &mut Machine, input: &Request) -> Value {
         let code = session.error_code.as_deref().unwrap_or("SESSION_UNKNOWN");
         return blocked(Some(provider), code);
     }
-    let count = session.online_device_count;
-    let limit = session.online_device_limit;
-    let dorm_count_full = provider == "dorm" && count.is_some_and(|count| count >= DORM_LIMIT);
-    let confirmed_full = dorm_count_full && limit == Some(DORM_LIMIT);
-    let full = (dorm_count_full && limit.unwrap_or(DORM_LIMIT) == DORM_LIMIT)
-        || session.error_code.as_deref() == Some("AUTH_DEVICE_LIMIT");
-    let force = input.operation == Some(Operation::Force);
-    if input.operation == Some(Operation::Recover) {
+    let confirmed_dorm_offline = provider == "dorm"
+        && session.state == "offline"
+        && session.exact_online_record_present != Some(true)
+        && !session.account_conflict;
+    if input.operation == Some(Operation::Recover) && !confirmed_dorm_offline {
         if provider != "dorm" {
             return blocked(Some(provider), "PROVIDER_DISABLED");
         }
         match session.exact_online_record_present {
             Some(true) => return blocked(Some(provider), "NET_CAMPUS_EGRESS_UNAVAILABLE"),
-            Some(false) if count.is_some() && limit == Some(DORM_LIMIT) => {}
-            _ => return blocked(Some(provider), "SESSION_UNKNOWN"),
+            Some(false) => {}
+            None => return blocked(Some(provider), "SESSION_UNKNOWN"),
         }
     } else if session.state == "online" && session.account_match == Some(true) {
         return json!({"action": "unchanged", "provider": provider, "error_code": "SESSION_ONLINE"});
+    } else if session.state != "offline" {
+        return blocked(
+            Some(provider),
+            session.error_code.as_deref().unwrap_or("SESSION_UNKNOWN"),
+        );
+    } else if session.exact_online_record_present == Some(true) {
+        return blocked(Some(provider), "SESSION_UNKNOWN");
     }
 
-    if force {
-        if !confirmed_full
-            || !(session.state == "offline"
-                || session.error_code.as_deref() == Some("AUTH_DEVICE_LIMIT"))
-        {
-            return blocked(Some(provider), "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED");
+    // Read-only online detection remains available during cooldown. Only an
+    // actual authentication is held, before credentials are accessed.
+    if let (Some(now), Some(history)) = (input.now, machine.history.get(provider)) {
+        if let Some(until) = history.until.filter(|until| now < *until) {
+            if input.automatic
+                || history.last_error_code.as_deref() != Some("NET_SERVICE_UNAVAILABLE")
+            {
+                machine.state = State::BackingOff {
+                    provider: provider.to_owned(),
+                    until,
+                };
+                return blocked(Some(provider), "PROVIDER_BACKING_OFF");
+            }
         }
-    } else {
-        if provider == "dorm" && limit.is_some() && count.is_none() {
-            return blocked(Some(provider), "SESSION_UNKNOWN");
-        }
-        if full {
-            return blocked(Some(provider), "AUTH_DEVICE_LIMIT");
-        }
-        if input.operation != Some(Operation::Recover) && session.state != "offline" {
-            return blocked(
-                Some(provider),
-                session.error_code.as_deref().unwrap_or("SESSION_UNKNOWN"),
-            );
+        if input.automatic {
+            if let Some(until) = history.auto_not_before.filter(|until| now < *until) {
+                machine.state = State::BackingOff {
+                    provider: provider.to_owned(),
+                    until,
+                };
+                return blocked(Some(provider), "PROVIDER_BACKING_OFF");
+            }
         }
     }
     machine.state = State::AuthorizingCredentialUse {
@@ -504,6 +525,15 @@ fn credential(machine: &mut Machine, input: &Request) -> Value {
     if !is_enabled(input, provider) {
         return blocked(Some(provider), "PROVIDER_DISABLED");
     }
+    if let Some(now) = input.now {
+        let history = machine.history.entry(provider.to_owned()).or_default();
+        let next = now + MIN_AUTO_AUTH_INTERVAL;
+        history.auto_not_before = Some(
+            history
+                .auto_not_before
+                .map_or(next, |existing| existing.max(next)),
+        );
+    }
     machine.state = State::LoggingIn {
         provider: provider.to_owned(),
     };
@@ -523,6 +553,7 @@ fn complete(machine: &mut Machine, input: &Request) -> Value {
             Some("succeeded" | "unchanged") => {
                 history.failures = 0;
                 history.until = None;
+                history.last_error_code = None;
                 if input
                     .session
                     .as_ref()
@@ -557,8 +588,10 @@ fn complete(machine: &mut Machine, input: &Request) -> Value {
                     let delays = [120.0, 300.0, 600.0, 900.0];
                     let delay = delays[history.failures.min(delays.len() - 1)];
                     history.failures = (history.failures + 1).min(delays.len());
-                    let until = input.now + delay * (1.0 + input.jitter.clamp(0.0, 0.15));
+                    let now = input.now.unwrap_or(0.0);
+                    let until = now + delay * (1.0 + input.jitter.clamp(0.0, 0.15));
                     history.until = Some(until);
+                    history.last_error_code = Some(code.to_owned());
                     State::BackingOff {
                         provider: provider.to_owned(),
                         until,
@@ -616,4 +649,41 @@ fn automatic_action(args: &Value) -> Value {
         return json!({"action": "blocked", "error_code": error_code.unwrap_or(fallback)});
     };
     json!({"action": action})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_safety_state_resets_fatal_and_backoff_for_target_provider() {
+        let created = dispatch("new", &json!({"generation": 0})).unwrap();
+        let machine = created["machine"].clone();
+        let completed = dispatch(
+            "complete",
+            &json!({
+                "machine": machine,
+                "generation": 0,
+                "operation": "login",
+                "provider": "dorm",
+                "outcome": "failed",
+                "error_code": "AUTH_BAD_PASSWORD",
+                "retryable": false,
+                "now": 100.0
+            }),
+        )
+        .unwrap();
+        assert_eq!(completed["machine"]["state"]["kind"], "fatal");
+
+        let cleared = dispatch(
+            "clear_safety_state",
+            &json!({
+                "machine": completed["machine"],
+                "provider": "dorm"
+            }),
+        )
+        .unwrap();
+        assert_eq!(cleared["machine"]["state"]["kind"], "idle");
+        assert!(cleared["machine"]["history"].as_object().unwrap().is_empty());
+    }
 }

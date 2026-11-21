@@ -29,22 +29,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                     dormPassword,
                     teachingPassword in
                     guard let model else { return }
-                    try model.saveConfiguration(configuration, password: nil)
-                    try model.saveCampusProviderConfiguration(providerConfiguration)
-                    if let dormPassword {
-                        try model.saveProviderPassword(
-                            dormPassword,
-                            providerID: .dorm,
-                            providerConfiguration: providerConfiguration
-                        )
-                    }
-                    if let teachingPassword {
-                        try model.saveProviderPassword(
-                            teachingPassword,
-                            providerID: .teaching,
-                            providerConfiguration: providerConfiguration
-                        )
-                    }
+                    try await model.saveSettings(
+                        configuration: configuration,
+                        providerConfiguration: providerConfiguration,
+                        dormPassword: dormPassword,
+                        teachingPassword: teachingPassword
+                    )
                     self?.close()
                 },
                 onCancel: { [weak self] in self?.close() }

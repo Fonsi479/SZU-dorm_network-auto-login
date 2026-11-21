@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -61,7 +62,17 @@ class ProcessAuthenticationLock:
         self._handle = None
         self._thread_locked = False
 
-    def acquire(self) -> bool:
+    def acquire(self, timeout: float = 0.0) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if self._try_acquire():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.04, remaining))
+
+    def _try_acquire(self) -> bool:
         if not _IN_PROCESS_AUTH_LOCK.acquire(blocking=False):
             return False
         self._thread_locked = True
@@ -183,6 +194,8 @@ class WindowsCampusService:
         process_lock: ProcessAuthenticationLock | Any | None = None,
         coordinator_factory: Callable[..., CampusNetworkCoordinator] = CampusNetworkCoordinator,
         direct_egress_probe: Callable[[dict[str, Any], str], Any] = probe_campus_egress_direct,
+        status_wait_seconds: float = 0.0,
+        operation_wait_seconds: float = 0.0,
     ) -> None:
         self.config_loader = config_loader
         self.detector = detector or WindowsEnvironmentDetector()
@@ -190,14 +203,27 @@ class WindowsCampusService:
         self.process_lock = process_lock or ProcessAuthenticationLock()
         self.coordinator_factory = coordinator_factory
         self.direct_egress_probe = direct_egress_probe
+        self.status_wait_seconds = max(0.0, float(status_wait_seconds))
+        self.operation_wait_seconds = max(0.0, float(operation_wait_seconds))
         self.generation = 0
         self._providers: dict[str, Any] | None = None
         self._coordinator: CampusNetworkCoordinator | None = None
         self._config_fingerprint = ""
         self._runtime_lock = threading.RLock()
 
+    def _acquire_lock(self, timeout: float) -> bool:
+        try:
+            return bool(self.process_lock.acquire(timeout=timeout))
+        except TypeError:
+            return bool(self.process_lock.acquire())
+
+    def clear_provider_state(self, provider_id: str | None = None) -> None:
+        with self._runtime_lock:
+            if self._coordinator is not None:
+                self._coordinator.clear_provider_state(provider_id)
+
     def status(self) -> dict[str, Any]:
-        if not self.process_lock.acquire():
+        if not self._acquire_lock(self.status_wait_seconds):
             return self._stale_status("OPERATION_IN_PROGRESS")
         try:
             return self._status_locked()
@@ -242,7 +268,7 @@ class WindowsCampusService:
         return self.status()
 
     def recover_automatically(self) -> AuthResult:
-        if not self.process_lock.acquire():
+        if not self._acquire_lock(self.operation_wait_seconds):
             return AuthResult(AuthOutcome.BLOCKED, "auto", error_code="OPERATION_IN_PROGRESS")
         try:
             result, session_state = self._recover_automatically_locked()
@@ -328,7 +354,7 @@ class WindowsCampusService:
         ), session.state.value
 
     def login(self, requested_provider: str = "auto", *, manual: bool = False) -> AuthResult:
-        if not self.process_lock.acquire():
+        if not self._acquire_lock(self.operation_wait_seconds):
             return AuthResult(AuthOutcome.BLOCKED, requested_provider, error_code="OPERATION_IN_PROGRESS")
         try:
             return self._login_locked(requested_provider, manual=manual)
@@ -350,7 +376,7 @@ class WindowsCampusService:
                 requested_provider,
                 error_code="AUTH_DEVICE_REPLACEMENT_UNSUPPORTED",
             )
-        if not self.process_lock.acquire():
+        if not self._acquire_lock(self.operation_wait_seconds):
             return AuthResult(AuthOutcome.BLOCKED, requested_provider, error_code="OPERATION_IN_PROGRESS")
         try:
             return self._login_locked(requested_provider, manual=True, force=True)
@@ -399,7 +425,7 @@ class WindowsCampusService:
         }
 
     def logout(self, requested_provider: str) -> AuthResult:
-        if not self.process_lock.acquire():
+        if not self._acquire_lock(self.operation_wait_seconds):
             return AuthResult(AuthOutcome.BLOCKED, requested_provider, error_code="OPERATION_IN_PROGRESS")
         try:
             return self._logout_locked(requested_provider)
@@ -602,7 +628,10 @@ def get_process_service() -> WindowsCampusService:
     global _PROCESS_SERVICE
     with _PROCESS_SERVICE_LOCK:
         if _PROCESS_SERVICE is None:
-            _PROCESS_SERVICE = WindowsCampusService()
+            _PROCESS_SERVICE = WindowsCampusService(
+                status_wait_seconds=5.0,
+                operation_wait_seconds=12.0,
+            )
         return _PROCESS_SERVICE
 
 

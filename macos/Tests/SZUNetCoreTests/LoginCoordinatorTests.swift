@@ -19,8 +19,8 @@ struct LoginCoordinatorTests {
         #expect(requests.first?.sourceIP == fixture.sourceIP)
     }
 
-    @Test("legacy manual and automatic login stop at Dorm 3/3 without credentials")
-    func deviceLimitStopsLegacyLogin() async throws {
+    @Test("legacy automatic and manual login both work at full occupancy")
+    func legacyManualAndAutomaticIgnoreOccupancy() async throws {
         let automaticFixture = try CoordinatorFixture(
             sessionOnline: false,
             onlineDeviceCount: 3,
@@ -28,9 +28,9 @@ struct LoginCoordinatorTests {
         )
         defer { automaticFixture.removeTemporaryFiles() }
         let automatic = await automaticFixture.coordinator.checkAndLogin()
-        #expect(automatic.reason == "AUTH_DEVICE_LIMIT")
-        #expect(automaticFixture.credentialStore.passwordReadCount == 0)
-        #expect(await automaticFixture.client.loginRequests.isEmpty)
+        #expect(automatic.outcome == .authenticated)
+        #expect(automaticFixture.credentialStore.passwordReadCount == 1)
+        #expect(await automaticFixture.client.loginRequests.count == 1)
 
         let manualFixture = try CoordinatorFixture(
             sessionOnline: false,
@@ -39,13 +39,13 @@ struct LoginCoordinatorTests {
         )
         defer { manualFixture.removeTemporaryFiles() }
         let manual = await manualFixture.coordinator.loginNow()
-        #expect(manual.reason == "AUTH_DEVICE_LIMIT")
-        #expect(manualFixture.credentialStore.passwordReadCount == 0)
-        #expect(await manualFixture.client.loginRequests.isEmpty)
+        #expect(manual.outcome == .authenticated)
+        #expect(manualFixture.credentialStore.passwordReadCount == 1)
+        #expect(await manualFixture.client.loginRequests.count == 1)
     }
 
-    @Test("legacy force login requires 3/3 and then performs one login")
-    func forceLoginRequiresDeviceLimit() async throws {
+    @Test("legacy force login performs a single ordinary login")
+    func legacyForceLoginSubmitsOnce() async throws {
         let fixture = try CoordinatorFixture(
             sessionOnline: false,
             onlineDeviceCount: 3,

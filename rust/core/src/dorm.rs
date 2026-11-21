@@ -11,6 +11,7 @@ pub(crate) fn dispatch(op: &str, args: &Value) -> Result<Value, String> {
         "classify" => portal::classify(&args["value"]),
         "boolean" => json!({"value": portal::boolean(&args["value"])}),
         "login_params" => portal::login_params(args),
+        "err_code_params" => portal::err_code_params(args),
         "unbind_params" => portal::unbind_params(args),
         "logout_params" => portal::logout_params(args),
         "terminal" => portal::terminal(args),
@@ -105,29 +106,56 @@ fn probe(args: &Value) -> Value {
 fn login_step(args: &Value) -> Value {
     let status = args["http_status"].as_i64().unwrap_or_default();
     let failure = string(args, "transport_error");
-    let mut reason = "portal_interface_changed";
+    let mut reason = "portal_interface_changed".to_owned();
     let mut outcome = "failed";
     let mut verify = false;
+    let mut fetch_err_code = false;
     if !failure.is_empty() {
-        reason = &failure;
+        reason = failure.clone();
         verify = failure != "request_cancelled" && args["recover_ambiguous"] == true;
+    } else if status == 503 {
+        reason = "service_unavailable".to_owned();
+        outcome = "unknown";
+        verify = args["recover_ambiguous"] == true;
     } else if status >= 500 {
-        reason = "server_response_uncertain";
+        reason = "server_response_uncertain".to_owned();
         outcome = "unknown";
         verify = args["recover_ambiguous"] == true;
     } else if (200..300).contains(&status) {
-        let verdict = portal::classify(&portal::parse(&string(args, "text")));
+        let mut verdict = portal::classify(&portal::parse(&string(args, "text")));
+        if let Some(err_code_text) = args.get("err_code_text").and_then(Value::as_str) {
+            if !err_code_text.trim().is_empty() {
+                let parsed_err = portal::parse(err_code_text);
+                let prompt = first([
+                    string(&parsed_err, "error_prompt_zh"),
+                    string(&parsed_err, "error_prompt_en"),
+                    string(&parsed_err, "msg"),
+                ]);
+                if !prompt.is_empty() {
+                    let enriched = portal::classify(&json!({ "result": 0, "msg": prompt }));
+                    let enriched_reason = string(&enriched, "error_reason");
+                    if !enriched_reason.is_empty() && enriched_reason != "server_failed" {
+                        verdict = enriched;
+                    }
+                }
+            }
+        }
         match verdict["accepted"].as_bool() {
             Some(false) => {
-                reason = if verdict["password_error"] == true {
-                    "password_error"
+                fetch_err_code = verdict["needs_err_code"] == true
+                    && args.get("err_code_text").is_none();
+                let mapped = string(&verdict, "error_reason");
+                reason = if !mapped.is_empty() {
+                    mapped
+                } else if verdict["password_error"] == true {
+                    "password_error".to_owned()
                 } else {
-                    "server_failed"
+                    "server_failed".to_owned()
                 };
             }
             Some(true) => {
                 outcome = "unknown";
-                reason = "session_verification_unavailable";
+                reason = "session_verification_unavailable".to_owned();
                 verify = true;
             }
             None => {
@@ -136,14 +164,20 @@ fn login_step(args: &Value) -> Value {
             }
         }
         if verdict["accepted"] == true && args["verification"] == false {
-            reason = "login_not_confirmed";
+            reason = "login_not_confirmed".to_owned();
         }
     }
     if verify && args["verification"] == true {
         outcome = "success";
-        reason = "session_verified";
+        reason = "session_verified".to_owned();
     }
-    json!({"status": outcome, "reason": reason, "verify": verify && args.get("verification").is_none()})
+    json!({
+        "status": outcome,
+        "reason": reason,
+        "verify": verify && args.get("verification").is_none(),
+        "fetch_err_code": fetch_err_code,
+        "service_unavailable": status == 503,
+    })
 }
 
 fn logout_start(args: &Value) -> Value {
@@ -187,10 +221,13 @@ fn provider_result(args: &Value) -> Value {
     } else {
         let code = match reason.as_str() {
             "password_error" => "AUTH_BAD_PASSWORD",
+            "account_not_found" => "AUTH_ACCOUNT_NOT_FOUND",
+            "account_blocked" => "AUTH_ACCOUNT_BLOCKED",
+            "device_limit" => "AUTH_DEVICE_LIMIT",
+            "service_unavailable" => "NET_SERVICE_UNAVAILABLE",
             "logout_url_not_configured" | "logout_url_invalid" => "CFG_INVALID",
-            "gateway_unreachable" | "request_exception" | "server_response_uncertain" => {
-                "NET_TIMEOUT"
-            }
+            "gateway_unreachable" | "request_exception" | "server_response_uncertain"
+            | "server_busy" => "NET_TIMEOUT",
             "portal_url_invalid" | "portal_interface_changed" => "ENV_PORTAL_IDENTITY_UNVERIFIED",
             "source_ip_unverified" | "terminal_ip_not_found" => "ENV_SOURCE_ROUTE_UNVERIFIED",
             "logout_not_confirmed" => "SESSION_ONLINE",
@@ -216,6 +253,8 @@ fn provider_result(args: &Value) -> Value {
         first([string(confirmed, "state"), "unknown".into()])
     };
     let retryable = code == "NET_TIMEOUT"
+        || code == "NET_SERVICE_UNAVAILABLE"
+        || (!logout && code == "AUTH_NOT_CONFIRMED" && status != "success")
         || status == "success"
             && !success
             && (confirmed["state"] == "offline" || confirmed["state"] == "unknown");
@@ -304,5 +343,98 @@ mod tests {
         assert_eq!(logout["wlan_user_mac"], "000000000000");
         assert_eq!(unbind["wlan_user_mac"], "aabbccddeeff");
         assert_eq!(logout["wlan_user_ip"], "192.0.2.20");
+    }
+
+    #[test]
+    fn official_szu_ret_code_and_a78_radius_errors_classify_accurately() {
+        // ret_code=2 means terminal IP already online -> accepted=true + verify=true
+        let already = dispatch(
+            "login_step",
+            &json!({"http_status": 200, "text": r#"dr1003({"result":0,"ret_code":2,"msg":""});"#}),
+        )
+        .unwrap();
+        assert_eq!(already["verify"], true);
+
+        // ret_code=1 with empty msg requests err_code secondary lookup
+        let empty_pw = dispatch(
+            "login_step",
+            &json!({"http_status": 200, "text": r#"dr1003({"result":0,"ret_code":1,"msg":""});"#}),
+        )
+        .unwrap();
+        assert_eq!(empty_pw["fetch_err_code"], true);
+        assert_eq!(empty_pw["reason"], "password_error");
+
+        // Enriched via /eportal/portal/err_code -> maps device limit accurately
+        let enriched = dispatch(
+            "login_step",
+            &json!({
+                "http_status": 200,
+                "text": r#"dr1003({"result":0,"ret_code":1,"msg":""});"#,
+                "err_code_text": r#"dr1005({"result":1,"error_prompt_zh":"登录超过人数限制"});"#,
+            }),
+        )
+        .unwrap();
+        assert_eq!(enriched["fetch_err_code"], false);
+        assert_eq!(enriched["reason"], "device_limit");
+
+        // Official a78.js Radius error strings
+        for (msg, expected_reason, expected_code, retryable) in [
+            ("userid error2", "password_error", "AUTH_BAD_PASSWORD", false),
+            ("auth error99", "password_error", "AUTH_BAD_PASSWORD", false),
+            ("userid error1", "account_not_found", "AUTH_ACCOUNT_NOT_FOUND", false),
+            ("set_onlinet error", "device_limit", "AUTH_DEVICE_LIMIT", false),
+            ("Authentication Fail ErrCode=05", "account_blocked", "AUTH_ACCOUNT_BLOCKED", false),
+            ("Oppp error: User dial-in so soon", "server_busy", "NET_TIMEOUT", true),
+        ] {
+            let step = dispatch(
+                "login_step",
+                &json!({"http_status": 200, "text": format!(r#"dr1003({{"result":0,"ret_code":1,"msg":"{msg}"}});"#)}),
+            )
+            .unwrap();
+            assert_eq!(step["reason"], expected_reason, "msg={msg}");
+            let prov = dispatch(
+                "provider_result",
+                &json!({"status": step["status"], "reason": step["reason"], "logout": false}),
+            )
+            .unwrap();
+            assert_eq!(prov["error_code"], expected_code, "msg={msg}");
+            assert_eq!(prov["retryable"], retryable, "msg={msg}");
+        }
+
+        // ret_code=3 -> system busy -> retryable NET_TIMEOUT
+        let busy = dispatch(
+            "login_step",
+            &json!({"http_status": 200, "text": r#"dr1003({"result":0,"ret_code":3,"msg":""});"#}),
+        )
+        .unwrap();
+        assert_eq!(busy["reason"], "server_busy");
+
+        // Logout verification schedule spans ~4.5s (5 attempts)
+        let fourth = dispatch(
+            "verify_step",
+            &json!({"logout": true, "observations": ["online", "online", "online"]}),
+        )
+        .unwrap();
+        assert_eq!(fourth["delay_ms"], 1500);
+        let fifth = dispatch(
+            "verify_step",
+            &json!({"logout": true, "observations": ["online", "online", "online", "online"]}),
+        )
+        .unwrap();
+        assert_eq!(fifth["delay_ms"], 1600);
+
+        // Endpoint defaults /a79.htm and /drcom/chkstatus to port 80 and resolves /err_code on 801
+        let status_url = dispatch(
+            "endpoint",
+            &json!({"role": "status", "login_url": "http://172.30.255.42:801/eportal/portal/login"}),
+        )
+        .unwrap();
+        assert_eq!(status_url["url"], "http://172.30.255.42/drcom/chkstatus");
+        let err_url = dispatch(
+            "endpoint",
+            &json!({"role": "err_code", "login_url": "http://172.30.255.42:801/eportal/portal/login"}),
+        )
+        .unwrap();
+        assert_eq!(err_url["url"], "http://172.30.255.42:801/eportal/portal/err_code");
     }
 }

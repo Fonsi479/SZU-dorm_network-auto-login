@@ -282,14 +282,14 @@ struct SZUNETModuleTests {
                 command: .forceLogin,
                 provider: .dorm,
                 interactive: true,
-                timeoutSeconds: 30
+                timeoutSeconds: 60
             ),
         ])
     }
 
-    @Test("device-limit prompt cancellation sends no force command")
+    @Test("a reported limit during manual login never dispatches a second command")
     @MainActor
-    func deviceLimitPromptRequiresExplicitConfirmation() async {
+    func reportedLimitDoesNotDispatchAnotherLogin() async {
         let executor = DeviceLimitCommandExecutor()
         let module = SZUNETModule(executor: executor)
         let store = SZUNETFeatureStore(module: module)
@@ -298,20 +298,9 @@ struct SZUNETModuleTests {
         store.manualLogin(provider: .dorm)
         try? await Task.sleep(for: .milliseconds(1))
         await waitUntilStoreIdle(store)
-        #expect(store.forceLoginProvider == .dorm)
-        store.cancelForceLogin()
-        #expect(store.forceLoginProvider == nil)
-        #expect(await executor.recordedCommands().filter { $0.command == .forceLogin }.isEmpty)
-
-        store.manualLogin(provider: .dorm)
-        try? await Task.sleep(for: .milliseconds(1))
-        await waitUntilStoreIdle(store)
-        store.confirmForceLogin()
-        try? await Task.sleep(for: .milliseconds(1))
-        await waitUntilStoreIdle(store)
-        #expect(await executor.recordedCommands().filter { $0.command == .forceLogin }.count == 1)
-        store.confirmForceLogin()
-        #expect(await executor.recordedCommands().filter { $0.command == .forceLogin }.count == 1)
+        let commands = await executor.recordedCommands()
+        #expect(commands.filter { $0.command == .login }.count == 1)
+        #expect(commands.filter { $0.command == .forceLogin }.isEmpty)
         await store.shutdown()
     }
 

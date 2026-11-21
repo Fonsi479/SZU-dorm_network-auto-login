@@ -4,9 +4,7 @@ public enum SZUNETCommand: String, Codable, CaseIterable, Hashable, Sendable {
     case status
     case check
     case login
-    /// Explicitly acknowledged Dorm device-limit takeover. This command is
-    /// never issued by automatic-login lanes; callers must obtain a visible
-    /// user confirmation before dispatching it.
+    /// Legacy interactive Dorm login command.
     case forceLogin = "force-login"
     case logout
     case pause
@@ -19,6 +17,16 @@ public enum SZUNETCommand: String, Codable, CaseIterable, Hashable, Sendable {
     case probeEvery300Seconds = "probe-every-300-seconds"
     case openSettings = "open-settings"
     case diagnostics
+
+    public func timeoutForUserAction(provider: SZUNETCommandProvider) -> Int {
+        switch self {
+        case .status: 10
+        // A manual Dorm login may queue behind an automatic attempt, then
+        // need its own read-only confirmation window after a 503.
+        case .login, .forceLogin: provider == .teaching ? 30 : 60
+        default: 30
+        }
+    }
 }
 
 public enum SZUNETProbeInterval: Int, CaseIterable, Hashable, Identifiable, Sendable {
@@ -196,6 +204,7 @@ enum SZUNETStableCode {
         "AUTH_ACCOUNT_BLOCKED",
         "AUTH_ACCOUNT_NOT_FOUND",
         "AUTH_BAD_PASSWORD",
+        "AUTH_DEVICE_COUNT_UNKNOWN",
         "AUTH_DEVICE_LIMIT",
         "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED",
         "AUTH_IP_ALREADY_ONLINE",
@@ -216,6 +225,7 @@ enum SZUNETStableCode {
         "NET_DNS_FAILED",
         "NET_CAMPUS_EGRESS_UNAVAILABLE",
         "NET_PROXY_INTERCEPTED",
+        "NET_SERVICE_UNAVAILABLE",
         "NET_TIMEOUT",
         "NET_TLS_FAILED",
         "OPERATION_CANCELLED",

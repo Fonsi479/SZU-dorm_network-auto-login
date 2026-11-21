@@ -121,7 +121,16 @@ class DormDrcomResponseTests(unittest.TestCase):
         ):
             result = client.login_with_result("student-id", "password")
         self.assertEqual(result.status, "unknown")
-        self.assertEqual(result.reason, "server_response_uncertain")
+        self.assertEqual(result.reason, "service_unavailable")
+
+        with patch.object(
+            client.session,
+            "get",
+            return_value=_Response("bad gateway", status_code=502),
+        ):
+            bad_gateway = client.login_with_result("student-id", "password")
+        self.assertEqual(bad_gateway.status, "unknown")
+        self.assertEqual(bad_gateway.reason, "server_response_uncertain")
 
     @patch("src.szu_netlogin.dorm_drcom_client._get_source_ip", return_value="172.24.182.13")
     def test_login_rejects_redirect_without_following_or_external_request(self, _get_source_ip) -> None:
@@ -184,7 +193,7 @@ class PortalSessionTests(unittest.TestCase):
         ]
         _account_records, count, reliable = _account_online_records(records, "481505")
         self.assertTrue(reliable)
-        self.assertEqual(count, DORM_ONLINE_DEVICE_LIMIT)
+        self.assertEqual(count, 4)
 
     def test_mac_row_and_mac_missing_duplicate_share_one_device(self) -> None:
         records = [

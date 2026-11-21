@@ -13,6 +13,19 @@ public struct SRunPortalConfiguration: Equatable, Sendable {
     public let portalURL: URL
     public let acid: String
     public let clientIP: String
+    public let defaultDomainSuffix: String
+
+    public init(
+        portalURL: URL,
+        acid: String,
+        clientIP: String,
+        defaultDomainSuffix: String = ""
+    ) {
+        self.portalURL = portalURL
+        self.acid = acid
+        self.clientIP = clientIP
+        self.defaultDomainSuffix = defaultDomainSuffix
+    }
 }
 
 public enum SRunPortalDiscovery {
@@ -37,6 +50,11 @@ public enum SRunPortalDiscovery {
               let clientIP = result["client_ip"] as? String else {
             throw SRunPortalDiscoveryError("INTERNAL_ERROR")
         }
-        return SRunPortalConfiguration(portalURL: entryURL, acid: acid, clientIP: clientIP)
+        return SRunPortalConfiguration(
+            portalURL: entryURL,
+            acid: acid,
+            clientIP: clientIP,
+            defaultDomainSuffix: result["default_domain_suffix"] as? String ?? ""
+        )
     }
 }

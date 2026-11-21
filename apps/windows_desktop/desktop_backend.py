@@ -718,6 +718,7 @@ class DesktopBackend:
                     set_provider_enabled(args["provider"], args["enabled"], path=self._config_path)
                 else:
                     set_provider_account(args["provider"], args["account"], path=self._config_path)
+                self._service.clear_provider_state(args["provider"])
                 self._service.network_changed()
                 self._status = None
                 self._next_refresh = self._clock()
@@ -730,6 +731,7 @@ class DesktopBackend:
                 if not identity or identity == USERNAME_PLACEHOLDER:
                     return action_result(False, "请先设置校园网账号。", "CFG_INVALID")
                 set_provider_password(config, args["provider"], args["password"])
+                self._service.clear_provider_state(args["provider"])
                 self._service.network_changed()
                 self._next_refresh = self._clock()
                 return action_result(True, "密码已保存到 Windows 凭据管理器。")

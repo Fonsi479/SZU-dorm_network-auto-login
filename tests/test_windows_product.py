@@ -266,7 +266,7 @@ class WindowsProductTests(unittest.TestCase):
                 online_device_limit=3,
             ),
         )
-        with patch("src.szu_netlogin.windows_product.get_provider_password") as get_password:
+        with patch("src.szu_netlogin.windows_product.get_provider_password", return_value="synthetic") as get_password:
             existing_result = self.service(
                 providers={"dorm": existing, "teaching": FakeProvider("teaching")},
                 direct_egress_probe=direct,
@@ -277,15 +277,14 @@ class WindowsProductTests(unittest.TestCase):
             ).recover_automatically()
 
         self.assertEqual(existing_result.error_code, "NET_CAMPUS_EGRESS_UNAVAILABLE")
-        self.assertEqual(full_result.error_code, "AUTH_DEVICE_LIMIT")
-        self.assertEqual((get_password.call_count, existing.login_calls, full.login_calls), (0, 0, 0))
+        self.assertEqual(full_result.outcome, AuthOutcome.SUCCEEDED)
+        self.assertEqual((get_password.call_count, existing.login_calls, full.login_calls), (1, 0, 1))
 
     def test_force_login_is_explicit_and_dorm_only(self):
         provider = FakeProvider(
             "dorm",
             session_result=SessionResult(
-                SessionState.UNKNOWN,
-                error_code="AUTH_DEVICE_LIMIT",
+                SessionState.OFFLINE,
                 online_device_count=3,
                 online_device_limit=3,
             ),

@@ -13,6 +13,8 @@ public protocol SZUNETEmbeddedControlling: Sendable {
     func resume() async throws
     func networkChanged() async
     func updateConfiguration(_ configuration: CampusProductConfiguration) async throws
+    func updateLegacyConfiguration(_ legacy: AppConfiguration) async
+    func clearSafetyState(for providerID: CampusProviderID?) async
 }
 
 extension CampusProductController: SZUNETEmbeddedControlling {}
@@ -21,6 +23,10 @@ public extension SZUNETEmbeddedControlling {
     func recoverAutomatically() async -> ProviderAuthResult {
         await login(requestedProvider: nil, automatic: true)
     }
+
+    func updateLegacyConfiguration(_ legacy: AppConfiguration) async {}
+
+    func clearSafetyState(for providerID: CampusProviderID?) async {}
 }
 
 public protocol SZUNETEmbeddedStateStoring: Sendable {
@@ -70,6 +76,11 @@ public actor SZUNETCoreStateStore: SZUNETEmbeddedStateStoring {
 
     public func savePassword(_ password: String, provider: CampusProviderID) throws {
         let configuration = try settingsStore.load()
+        // A hidden or stale Teaching password field must never overwrite the
+        // Dorm credential, nor silently save an unused Teaching credential.
+        guard provider != .teaching || !configuration.teachingUsesDormCredentials else {
+            throw SZUNETEmbeddedError.invalidProviderConfiguration
+        }
         let reference = configuration.settings(for: provider).credentialReference
         let service = CampusKeychainCredentialBroker.serviceName(for: provider)
         switch credentialMode {
@@ -139,10 +150,16 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
     private let stateStore: any SZUNETEmbeddedStateStoring
     private let capabilityChecker: any SZUNETHostCapabilityChecking
     private let logger: AppLogger
+    private let sleep: @Sendable (Duration) async throws -> Void
+    private let automaticAuthenticationEligibility: @Sendable () -> Bool
+    private let automaticRecoveryStabilizationDelay: Duration
     private let requestID: @Sendable () -> String
     private var enabled = false
     private var fallbackTask: Task<Void, Never>?
+    private var stabilizationTask: Task<Void, Never>?
+    private var stabilizationGeneration: UInt64 = 0
     private var recoveryInProgress = false
+    private var pendingRecoveryTrigger: AutomaticRecoveryTrigger?
 
     public init(
         configuration: SZUNETEmbeddedConfiguration,
@@ -150,6 +167,12 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         stateStore: any SZUNETEmbeddedStateStoring,
         capabilityChecker: any SZUNETHostCapabilityChecking = SZUNETMacHostCapabilityChecker(),
         logger: AppLogger = AppLogger(),
+        sleep: @escaping @Sendable (Duration) async throws -> Void = {
+            try await ContinuousClock().sleep(for: $0, tolerance: min(.seconds(5), $0 / 10))
+        },
+        automaticAuthenticationEligibility: @escaping @Sendable () -> Bool =
+            { SZUNETAutomaticAuthenticationGate.isEligible() },
+        automaticRecoveryStabilizationDelay: Duration = .seconds(10),
         requestID: @escaping @Sendable () -> String = { UUID().uuidString }
     ) {
         self.configuration = configuration
@@ -157,6 +180,9 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         self.stateStore = stateStore
         self.capabilityChecker = capabilityChecker
         self.logger = logger
+        self.sleep = sleep
+        self.automaticAuthenticationEligibility = automaticAuthenticationEligibility
+        self.automaticRecoveryStabilizationDelay = automaticRecoveryStabilizationDelay
         self.requestID = requestID
     }
 
@@ -179,6 +205,7 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
                 credentialAccessMode: configuration.credentialMode,
                 automaticCredentialAuthorization: {
                     (try? await stateStore.verifyOwnership(hostID: configuration.hostID)) == true
+                        && SZUNETAutomaticAuthenticationGate.isEligible()
                 }
             ),
             stateStore: stateStore,
@@ -204,15 +231,21 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
     }
 
     public func start(enabled shouldEnable: Bool) async throws {
-        guard shouldEnable else { enabled = false; fallbackTask?.cancel(); fallbackTask = nil; return }
+        guard shouldEnable else {
+            enabled = false
+            fallbackTask?.cancel()
+            fallbackTask = nil
+            cancelStabilization()
+            return
+        }
         guard !enabled else { return }
-        enabled = true
         let ownership = try await stateStore.ownership(for: configuration.hostID)
         if ownership.currentOwner == nil {
             _ = try await stateStore.claimOwnership(for: host)
         } else if ownership.isCurrentHostOwner {
             _ = try await stateStore.setOwnerRunning(true, hostID: configuration.hostID)
         }
+        enabled = true
         scheduleFallback()
     }
 
@@ -238,8 +271,8 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         requestedProvider: CampusProviderID? = nil,
         automatic: Bool = false
     ) async -> ProviderAuthResult {
-        if automatic, requestedProvider == nil {
-            return await runAutomaticRecovery(trigger: .hostScheduler)
+        if automatic {
+            return await runAutomaticLogin(requestedProvider: requestedProvider)
         }
         return await controller.login(requestedProvider: requestedProvider, automatic: automatic)
     }
@@ -248,17 +281,15 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         await runAutomaticRecovery(trigger: .hostScheduler)
     }
 
-    /// Performs the explicitly acknowledged Dorm device-limit takeover. The
-    /// caller is responsible for presenting confirmation; automatic lanes do
-    /// not call this method.
+    /// Accepts the legacy explicit Dorm command through the ordinary login policy.
     public func forceLogin(
         requestedProvider: CampusProviderID? = nil
     ) async -> ProviderAuthResult {
         await controller.forceLogin(requestedProvider: requestedProvider)
     }
 
-    /// Executes a Provider logout through Core. Teaching remains subject to
-    /// its existing Core safety gate (SRUN_LOGOUT_DISABLED).
+    /// Executes a Provider logout through Core. A Teaching request pauses
+    /// automatic recovery and requires verified account/source/session evidence.
     public func logout(providerID: CampusProviderID) async -> ProviderAuthResult {
         await controller.logout(providerID: providerID)
     }
@@ -373,8 +404,17 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         try await controller.updateConfiguration(value)
     }
 
+    public func updateLegacyConfiguration(_ configuration: AppConfiguration) async {
+        await controller.updateLegacyConfiguration(configuration)
+    }
+
     public func savePassword(_ password: String, provider: CampusProviderID) async throws {
         try await stateStore.savePassword(password, provider: provider)
+        await controller.clearSafetyState(for: provider)
+    }
+
+    public func clearSafetyState(for providerID: CampusProviderID? = nil) async {
+        await controller.clearSafetyState(for: providerID)
     }
 
     public func ownershipSnapshot() async throws -> CampusAutomationOwnershipSnapshot {
@@ -404,7 +444,9 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
 
     public func networkDidChange() async {
         guard enabled else { return }
+        let stabilizationGeneration = beginStabilization()
         await controller.networkChanged()
+        guard await waitForStabilization(stabilizationGeneration) else { return }
         if configuration.managesFallbackScheduling {
             await performAutomaticRecoveryIfEligible(trigger: .networkChange)
         }
@@ -414,6 +456,10 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
 
     public func wake() async -> SZUNETCommandResult {
         guard enabled else { return .blocked(requestId: "embedded-disabled", code: "PROVIDER_DISABLED") }
+        let stabilizationGeneration = beginStabilization()
+        guard await waitForStabilization(stabilizationGeneration) else {
+            return await executeIgnoringFailure(.status)
+        }
         if configuration.managesFallbackScheduling {
             await performAutomaticRecoveryIfEligible(trigger: .wake)
         }
@@ -422,20 +468,24 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
 
     public func shutdown() async throws {
         fallbackTask?.cancel(); fallbackTask = nil
-        guard enabled else { return }
+        let wasEnabled = enabled
+        enabled = false
+        cancelStabilization()
+        guard wasEnabled else { return }
         let ownership = try await stateStore.ownership(for: configuration.hostID)
         if ownership.isCurrentHostOwner {
             _ = try await stateStore.setOwnerRunning(false, hostID: configuration.hostID)
         }
-        enabled = false
     }
 
     public func disableAndReleaseOwnership() async throws {
         fallbackTask?.cancel(); fallbackTask = nil
-        guard enabled else { return }
+        let wasEnabled = enabled
+        enabled = false
+        cancelStabilization()
+        guard wasEnabled else { return }
         let ownership = try await stateStore.ownership(for: configuration.hostID)
         if ownership.isCurrentHostOwner { _ = try await stateStore.releaseOwnership(from: configuration.hostID) }
-        enabled = false
     }
 
     private func executeIgnoringFailure(_ command: SZUNETCommand) async -> SZUNETCommandResult {
@@ -523,13 +573,16 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
             return
         }
         fallbackTask?.cancel()
-        fallbackTask = Task { [weak self] in
+        fallbackTask = Task { [weak self, sleep] in
             while !Task.isCancelled {
                 guard let self else { return }
                 let automation = try? await self.stateStore.automationConfiguration()
-                let interval = automation?.probeIntervalSeconds
-                    ?? CampusAutomationPreferences.defaultProbeIntervalSeconds
-                try? await Task.sleep(for: .seconds(interval))
+                let interval = automation?.probeIntervalSeconds ?? 60
+                do {
+                    try await sleep(.seconds(interval))
+                } catch {
+                    return
+                }
                 if !Task.isCancelled {
                     await self.performAutomaticRecoveryIfEligible(trigger: .periodic)
                 }
@@ -538,33 +591,168 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
     }
 
     private func performAutomaticRecoveryIfEligible(trigger: AutomaticRecoveryTrigger) async {
+        guard await waitForPendingStabilization() else { return }
         guard enabled,
+              !Task.isCancelled,
               let automation = try? await stateStore.automationConfiguration(),
               automation.networkProbeEnabled,
               let product = try? await stateStore.loadProviderConfiguration(),
-              product.automaticEnabled,
-              (try? await stateStore.verifyOwnership(hostID: configuration.hostID)) == true else { return }
+              product.automaticEnabled else { return }
         _ = await runAutomaticRecovery(trigger: trigger)
+    }
+
+    private func runAutomaticLogin(
+        requestedProvider: CampusProviderID?
+    ) async -> ProviderAuthResult {
+        if requestedProvider == nil {
+            return await runAutomaticRecovery(trigger: .hostScheduler)
+        }
+        guard await prepareAutomaticAuthentication() else {
+            return automaticRecoverySuppressionResult()
+        }
+        guard enabled, !Task.isCancelled else { return automaticRecoverySuppressionResult() }
+        return await controller.login(requestedProvider: requestedProvider, automatic: true)
     }
 
     private func runAutomaticRecovery(
         trigger: AutomaticRecoveryTrigger
     ) async -> ProviderAuthResult {
+        guard enabled else { return .blocked(.dorm, "PROVIDER_DISABLED") }
+        guard await waitForPendingStabilization() else {
+            return automaticRecoverySuppressionResult()
+        }
+        guard await prepareAutomaticAuthentication() else {
+            return automaticRecoverySuppressionResult()
+        }
+        guard enabled, !Task.isCancelled else { return automaticRecoverySuppressionResult() }
         guard !recoveryInProgress else {
+            pendingRecoveryTrigger = trigger
             return .blocked(.dorm, "OPERATION_IN_PROGRESS")
         }
         recoveryInProgress = true
-        defer { recoveryInProgress = false }
-        let result = await controller.recoverAutomatically()
-        let count = result.onlineDeviceCount.map(String.init) ?? "unknown"
-        let limit = result.onlineDeviceLimit.map(String.init) ?? "unknown"
-        let resultCode = result.errorCode ?? "none"
-        logger.info(
-            "automatic_recovery trigger=\(trigger.rawValue) "
-                + "session=\(result.sessionState.rawValue) devices=\(count)/\(limit) "
-                + "outcome=\(result.outcome.rawValue) result=\(resultCode)"
-        )
-        return result
+        pendingRecoveryTrigger = nil
+        defer {
+            recoveryInProgress = false
+            pendingRecoveryTrigger = nil
+        }
+
+        var currentTrigger = trigger
+        while true {
+            let result = await controller.recoverAutomatically()
+            let count = result.onlineDeviceCount.map(String.init) ?? "unknown"
+            let limit = result.onlineDeviceLimit.map(String.init) ?? "unknown"
+            let resultCode = result.errorCode ?? "none"
+            logger.info(
+                "automatic_recovery trigger=\(currentTrigger.rawValue) "
+                    + "session=\(result.sessionState.rawValue) devices=\(count)/\(limit) "
+                    + "outcome=\(result.outcome.rawValue) result=\(resultCode)"
+            )
+            guard enabled,
+                  !Task.isCancelled,
+                  let pendingTrigger = pendingRecoveryTrigger else {
+                return result
+            }
+            pendingRecoveryTrigger = nil
+            currentTrigger = pendingTrigger
+            guard await waitForPendingStabilization(),
+                  await prepareAutomaticAuthentication() else {
+                return automaticRecoverySuppressionResult()
+            }
+        }
+    }
+
+    private func prepareAutomaticAuthentication() async -> Bool {
+        guard await waitForPendingStabilization() else { return false }
+        for _ in 0 ..< 3 {
+            let generation = stabilizationGeneration
+            guard enabled, !Task.isCancelled else { return false }
+            guard (try? await stateStore.verifyOwnership(hostID: configuration.hostID)) == true else {
+                return false
+            }
+            guard enabled, !Task.isCancelled else { return false }
+            if stabilizationGeneration != generation || stabilizationTask != nil {
+                guard await waitForPendingStabilization() else { return false }
+                continue
+            }
+            guard automaticAuthenticationEligibility() else {
+                logger.info("automatic_recovery suppressed=power-display")
+                return false
+            }
+            guard stabilizationGeneration == generation, stabilizationTask == nil else {
+                guard await waitForPendingStabilization() else { return false }
+                continue
+            }
+            return true
+        }
+        logger.info("automatic_recovery suppressed=stabilizing")
+        return false
+    }
+
+    private func automaticRecoverySuppressionResult() -> ProviderAuthResult {
+        if !enabled {
+            return .blocked(.dorm, "PROVIDER_DISABLED")
+        }
+        if Task.isCancelled {
+            return ProviderAuthResult(
+                outcome: .cancelled,
+                providerID: .dorm,
+                errorCode: "OPERATION_CANCELLED"
+            )
+        }
+        logger.info("automatic_recovery suppressed=stabilizing-or-power-display")
+        return .blocked(.dorm, "PROVIDER_BACKING_OFF")
+    }
+
+    private func beginStabilization() -> UInt64 {
+        stabilizationGeneration &+= 1
+        let generation = stabilizationGeneration
+        // Invalidate older event handlers, but keep the first deadline. A burst
+        // during link restoration must not keep pushing recovery into the future.
+        guard stabilizationTask == nil else { return generation }
+        let delay = automaticRecoveryStabilizationDelay
+        let sleep = self.sleep
+        stabilizationTask = Task {
+            do {
+                if delay != .zero {
+                    try await sleep(delay)
+                }
+                try Task.checkCancellation()
+            } catch {
+                return
+            }
+        }
+        return generation
+    }
+
+    private func waitForStabilization(_ generation: UInt64) async -> Bool {
+        guard let task = stabilizationTask else {
+            return generation == stabilizationGeneration
+        }
+        await task.value
+        guard enabled, !Task.isCancelled, stabilizationGeneration == generation else {
+            return false
+        }
+        stabilizationTask = nil
+        return true
+    }
+
+    private func waitForPendingStabilization() async -> Bool {
+        guard let task = stabilizationTask else {
+            return enabled && !Task.isCancelled
+        }
+        let generation = stabilizationGeneration
+        await task.value
+        guard enabled, !Task.isCancelled, stabilizationGeneration == generation else {
+            return false
+        }
+        stabilizationTask = nil
+        return true
+    }
+
+    private func cancelStabilization() {
+        stabilizationGeneration &+= 1
+        stabilizationTask?.cancel()
+        stabilizationTask = nil
     }
 }
 

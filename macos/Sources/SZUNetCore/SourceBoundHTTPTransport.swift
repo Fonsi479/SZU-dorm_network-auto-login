@@ -1,10 +1,20 @@
 import Foundation
 import Network
+import Security
 
 /// Executes one HTTP/1.1 request while requiring a specific local source IP.
-/// HTTPS uses Network.framework's default TLS verification and never falls back
-/// to cleartext when validation or source binding fails.
+/// HTTPS uses system trust-chain validation with the original host as its
+/// certificate identity and never falls back to cleartext.
 final class SourceBoundHTTPTransport {
+    private let teachingPortalAddressResolver: TeachingPortalAddressResolver
+    private static let trustVerificationQueue = DispatchQueue(
+        label: "SZUNetCore.TeachingPortalTLSVerification"
+    )
+
+    init(teachingPortalAddressResolver: TeachingPortalAddressResolver = TeachingPortalAddressResolver()) {
+        self.teachingPortalAddressResolver = teachingPortalAddressResolver
+    }
+
     func execute(
         _ request: URLRequest,
         sourceIP: String,
@@ -17,9 +27,24 @@ final class SourceBoundHTTPTransport {
               let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? (scheme == "https" ? 443 : 80))) else {
             throw SZUNetError.network("源地址绑定失败：请求 URL 无效。")
         }
+
+        let teachingPortalEndpoint = try teachingPortalAddressResolver.resolveIfApplicable(
+            host: host,
+            timeout: timeout
+        )
+        if let teachingPortalEndpoint,
+           teachingPortalEndpoint.wifiSourceIPv4 != sourceIP {
+            throw SZUNetError.network("源地址绑定失败：教学门户要求使用当前 Wi-Fi 地址。")
+        }
+
         let parameters: NWParameters
         if scheme == "https" {
-            parameters = NWParameters(tls: NWProtocolTLS.Options(), tcp: NWProtocolTCP.Options())
+            let tlsServerName = Self.tlsIdentityHost(
+                originalHost: host,
+                teachingPortalResolved: teachingPortalEndpoint != nil
+            )
+            let tlsOptions = tlsServerName.map(Self.tlsOptions(serverName:)) ?? NWProtocolTLS.Options()
+            parameters = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
         } else {
             parameters = .tcp
         }
@@ -28,7 +53,13 @@ final class SourceBoundHTTPTransport {
             host: NWEndpoint.Host(sourceIP),
             port: .any
         )
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
+        let remoteHost: NWEndpoint.Host
+        if let address = IPv4Address(teachingPortalEndpoint?.ipv4Address ?? host) {
+            remoteHost = .ipv4(address)
+        } else {
+            remoteHost = NWEndpoint.Host(host)
+        }
+        let connection = NWConnection(host: remoteHost, port: port, using: parameters)
         let wireRequest = try Self.makeWireRequest(request, host: host, port: port.rawValue, scheme: scheme)
         let operation = SourceBoundRequestOperation(
             connection: connection,
@@ -44,7 +75,40 @@ final class SourceBoundHTTPTransport {
         }
     }
 
-    private static func makeWireRequest(
+    private static func tlsOptions(serverName: String) -> NWProtocolTLS.Options {
+        let options = NWProtocolTLS.Options()
+        serverName.withCString {
+            sec_protocol_options_set_tls_server_name(options.securityProtocolOptions, $0)
+        }
+        sec_protocol_options_set_verify_block(
+            options.securityProtocolOptions,
+            { _, protocolTrust, completionHandler in
+                let trust = sec_trust_copy_ref(protocolTrust).takeRetainedValue() as SecTrust
+                let hostnamePolicy = SecPolicyCreateSSL(true, serverName as CFString)
+                guard SecTrustSetPolicies(trust, hostnamePolicy) == errSecSuccess else {
+                    completionHandler(false)
+                    return
+                }
+                let status = SecTrustEvaluateAsyncWithError(
+                    trust,
+                    Self.trustVerificationQueue
+                ) { _, trusted, _ in
+                    completionHandler(trusted)
+                }
+                if status != errSecSuccess {
+                    completionHandler(false)
+                }
+            },
+            Self.trustVerificationQueue
+        )
+        return options
+    }
+
+    static func tlsIdentityHost(originalHost: String, teachingPortalResolved: Bool) -> String? {
+        teachingPortalResolved ? originalHost : nil
+    }
+
+    static func makeWireRequest(
         _ request: URLRequest,
         host: String,
         port: UInt16,
@@ -289,7 +353,11 @@ private final class SourceBoundRequestOperation: @unchecked Sendable {
         while true {
             guard let sizeRange = remaining.range(of: lineBreak),
                   let sizeText = String(data: remaining[..<sizeRange.lowerBound], encoding: .ascii),
-                  let size = Int(sizeText.split(separator: ";", maxSplits: 1)[0], radix: 16) else {
+                  let size = Int(
+                      sizeText.split(separator: ";", maxSplits: 1)[0]
+                          .trimmingCharacters(in: .whitespaces),
+                      radix: 16
+                  ) else {
                 throw SZUNetError.network("源地址绑定响应的分块编码无效。")
             }
             remaining.removeSubrange(..<sizeRange.upperBound)

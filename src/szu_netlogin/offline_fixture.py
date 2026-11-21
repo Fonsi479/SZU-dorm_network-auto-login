@@ -46,12 +46,13 @@ class _OfflinePortalSession:
 
     def get(self, url: str, **kwargs: object) -> _FixtureResponse:
         parsed = urlsplit(url)
-        if parsed.hostname != "172.30.255.42" or parsed.port != 801:
+        path = parsed.path.rstrip("/")
+        expected_ports = (None, 80) if path.endswith(("/a79.htm", "/drcom/chkstatus")) else (801,)
+        if parsed.hostname != "172.30.255.42" or parsed.port not in expected_ports:
             raise AssertionError(f"fixture received an unbound URL: {url}")
         if kwargs.get("allow_redirects") is not False:
             raise AssertionError("portal requests must reject redirects")
         self.calls.append((url, kwargs))
-        path = parsed.path.rstrip("/")
 
         if path.endswith("/login"):
             if self.mode == "redirect":
@@ -154,7 +155,7 @@ def run_offline_portal_self_test() -> bool:
         error_client = DormDrcomClient(config)
         error_client.session = _OfflinePortalSession("error")
         error = error_client.login_with_result(USERNAME, "fixture-password", known_source_ip=SOURCE_IP)
-        if (error.status, error.reason) != ("unknown", "server_response_uncertain"):
+        if (error.status, error.reason) != ("unknown", "service_unavailable"):
             raise AssertionError(f"offline error fixture failed: {error}")
 
         failure_client = DormDrcomClient(config)

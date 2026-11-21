@@ -14,6 +14,8 @@ public final class NetworkProbe: NetworkProbing {
     public static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
 
+    static let partialEgressReason = "partial_external_reachability"
+
     private let transport: HTTPTransporting
     private let routeResolver: SourceRouteResolving
     private let logger: AppLogger
@@ -259,10 +261,15 @@ public final class NetworkProbe: NetworkProbing {
 
         let reason = failures.isEmpty ? "no_test_url" : failures.joined(separator: "; ")
         let route = requiredSourceIP == nil ? "default" : "campus-bound"
+        if requiredSourceIP != nil, !successfulHosts.isEmpty, !portalRedirect {
+            logger.info("网络出口检测：部分可用 route=\(route) evidence=one_host_reachable")
+            return (false, Self.partialEgressReason, false)
+        }
         if requiredSourceIP == nil {
             logger.info("网络出口检测：不可用 route=\(route) reason=\(reason)")
         } else {
-            logger.info("网络出口检测：不可用 route=\(route) evidence=all_candidates_failed")
+            let evidence = portalRedirect ? "portal_redirect" : "all_candidates_failed"
+            logger.info("网络出口检测：不可用 route=\(route) evidence=\(evidence)")
         }
         return (false, reason, portalRedirect)
     }

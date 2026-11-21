@@ -87,8 +87,8 @@ struct CampusNetworkCoordinatorTests {
         }
     }
 
-    @Test("Dorm 3/3 blocks manual and automatic login before credential access")
-    func deviceLimitBlocksNormalAndAutomaticLogin() async {
+    @Test("Dorm 3/3 allows manual and automatic login")
+    func fullOccupancyAllowsManualAndAutomaticLogin() async {
         for automatic in [false, true] {
             let provider = CoordinatorStubProvider(
                 .dorm,
@@ -106,17 +106,14 @@ struct CampusNetworkCoordinatorTests {
                 automatic: automatic
             )
 
-            #expect(result.outcome == .blocked)
-            #expect(result.errorCode == "AUTH_DEVICE_LIMIT")
-            #expect(result.onlineDeviceCount == 3)
-            #expect(result.onlineDeviceLimit == 3)
-            #expect(await broker.readCount == 0)
-            #expect(await provider.loginCount == 0)
+            #expect(result.outcome == .succeeded)
+            #expect(await broker.readCount == 1)
+            #expect(await provider.loginCount == 1)
         }
     }
 
-    @Test("force login bypasses only a confirmed Dorm 3/3 gate")
-    func forceLoginRequiresDormDeviceLimit() async {
+    @Test("legacy force login follows ordinary Dorm login regardless of occupancy")
+    func legacyForceLoginUsesOrdinaryDormPolicy() async {
         let provider = CoordinatorStubProvider(
             .dorm,
             onlineDeviceCount: 3,
@@ -150,9 +147,9 @@ struct CampusNetworkCoordinatorTests {
             context: context(dorm: true),
             username: "synthetic"
         )
-        #expect(belowLimit.errorCode == "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED")
-        #expect(await belowLimitBroker.readCount == 0)
-        #expect(await belowLimitProvider.loginCount == 0)
+        #expect(belowLimit.outcome == .succeeded)
+        #expect(await belowLimitBroker.readCount == 1)
+        #expect(await belowLimitProvider.loginCount == 1)
 
         let teaching = CoordinatorStubProvider(
             .teaching,
@@ -175,8 +172,8 @@ struct CampusNetworkCoordinatorTests {
         #expect(await teaching.loginCount == 0)
     }
 
-    @Test("Dorm unknown device count fails closed before credentials")
-    func unknownDormDeviceCountBlocksLogin() async {
+    @Test("definitively offline Dorm recovery continues when its device list is unavailable")
+    func unknownDormDeviceCountAllowsOrdinaryAutomaticLogin() async {
         let provider = CoordinatorStubProvider(
             .dorm,
             onlineDeviceCount: nil,
@@ -190,12 +187,57 @@ struct CampusNetworkCoordinatorTests {
 
         let result = await coordinator.login(
             context: context(dorm: true),
-            username: "synthetic"
+            username: "synthetic",
+            automatic: true
+        )
+
+        #expect(result.outcome == .succeeded)
+        #expect(await broker.readCount == 1)
+        #expect(await provider.loginCount == 1)
+    }
+
+    @Test("contradictory offline and exact-online evidence blocks automatic login")
+    func contradictoryOfflineEvidenceBlocksAutomaticLogin() async {
+        let provider = CoordinatorStubProvider(
+            .dorm,
+            exactOnlineRecordPresent: true,
+            onlineDeviceCount: nil,
+            onlineDeviceLimit: 3
+        )
+        let broker = CoordinatorCredentialBroker()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider],
+            credentialBroker: broker
+        )
+
+        let result = await coordinator.login(
+            context: context(dorm: true),
+            username: "synthetic",
+            automatic: true
         )
 
         #expect(result.errorCode == "SESSION_UNKNOWN")
         #expect(await broker.readCount == 0)
         #expect(await provider.loginCount == 0)
+    }
+
+    @Test("manual Dorm login works without a reported device count")
+    func manualLoginWithoutDeviceCount() async {
+        let provider = CoordinatorStubProvider(
+            .dorm,
+            onlineDeviceCount: nil,
+            onlineDeviceLimit: 3
+        )
+        let broker = CoordinatorCredentialBroker()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider],
+            credentialBroker: broker
+        )
+
+        let result = await coordinator.login(context: context(dorm: true), username: "synthetic")
+        #expect(result.outcome == .succeeded)
+        #expect(await broker.readCount == 1)
+        #expect(await provider.loginCount == 1)
     }
 
     @Test("stale Dorm recovery requires authoritative missing local record")
@@ -246,8 +288,8 @@ struct CampusNetworkCoordinatorTests {
         #expect(await missing.loginCount == 1)
     }
 
-    @Test("stale recovery blocks unknown count and rechecks a dynamic 3/3 limit")
-    func staleDormRecoveryRechecksDynamicLimit() async {
+    @Test("stale recovery uses local record evidence at unknown and full occupancy")
+    func staleDormRecoveryIgnoresOccupancy() async {
         let unknown = RecoveryProviderStub(sessions: [
             ProviderSessionResult(
                 state: .unknown,
@@ -267,8 +309,9 @@ struct CampusNetworkCoordinatorTests {
             context: context(dorm: true),
             username: "synthetic"
         )
-        #expect(unknownResult.errorCode == "SESSION_UNKNOWN")
-        #expect(await unknownBroker.readCount == 0)
+        #expect(unknownResult.outcome == .succeeded)
+        #expect(await unknownBroker.readCount == 1)
+        #expect(await unknown.loginCount == 1)
 
         let changing = RecoveryProviderStub(sessions: [
             ProviderSessionResult(
@@ -301,8 +344,8 @@ struct CampusNetworkCoordinatorTests {
             context: context(dorm: true),
             username: "synthetic"
         )
-        #expect(full.errorCode == "AUTH_DEVICE_LIMIT")
-        #expect(available.outcome == .succeeded)
+        #expect(full.outcome == .succeeded)
+        #expect(available.errorCode == "PROVIDER_BACKING_OFF")
         #expect(await changingBroker.readCount == 1)
         #expect(await changing.loginCount == 1)
     }
@@ -331,14 +374,12 @@ struct CampusNetworkCoordinatorTests {
     }
 
     @Test("generation change cancels prior work, blocks stale completion, and global mutex rejects overlap")
-    func generationCancellationAndMutex() async throws {
+    func generationCancellationAndMutex() async {
         let provider = CoordinatorStubProvider(.dorm, holdSession: true)
         let broker = CoordinatorCredentialBroker()
-        let lockURL = testOperationLockURL()
         let coordinator = CampusNetworkCoordinator(
             providers: [provider],
             credentialBroker: broker,
-            authenticationLockURL: lockURL,
             operationWaitTimeout: .zero
         )
         let first = Task {
@@ -358,18 +399,15 @@ struct CampusNetworkCoordinatorTests {
         #expect(await broker.readCount == 0)
         #expect(await provider.loginCount == 0)
         #expect(await provider.cancelledGenerations == [0])
-        try FileManager.default.removeItem(at: lockURL)
     }
 
     @Test("held login prevents concurrent logout globally")
-    func loginLogoutMutualExclusion() async throws {
+    func loginLogoutMutualExclusion() async {
         let provider = CoordinatorStubProvider(.dorm, holdSession: true)
         let broker = CoordinatorCredentialBroker()
-        let lockURL = testOperationLockURL()
         let coordinator = CampusNetworkCoordinator(
             providers: [provider],
             credentialBroker: broker,
-            authenticationLockURL: lockURL,
             operationWaitTimeout: .zero
         )
         let login = Task {
@@ -387,17 +425,13 @@ struct CampusNetworkCoordinatorTests {
 
         await coordinator.networkChanged(to: 1)
         _ = await login.value
-        try FileManager.default.removeItem(at: lockURL)
     }
 
     @Test("an overlapping status refresh and login serialize instead of rejecting each other")
-    func overlappingStatusAndLoginSerialize() async throws {
+    func overlappingStatusAndLoginSerialize() async {
         let provider = CoordinatorStubProvider(.dorm, holdSession: true)
         let broker = CoordinatorCredentialBroker()
-        let lockURL = testOperationLockURL()
-        let coordinator = CampusNetworkCoordinator(
-            providers: [provider], credentialBroker: broker, authenticationLockURL: lockURL
-        )
+        let coordinator = CampusNetworkCoordinator(providers: [provider], credentialBroker: broker)
         let login = Task {
             await coordinator.login(context: context(dorm: true), username: "synthetic")
         }
@@ -411,7 +445,7 @@ struct CampusNetworkCoordinatorTests {
         }
         // Let the status caller reach the operation slot while the login still
         // owns it, then let the login finish.
-        try await Task.sleep(for: .milliseconds(150))
+        try? await Task.sleep(for: .milliseconds(150))
         await provider.releaseHeldSession()
 
         let loginResult = await login.value
@@ -423,7 +457,84 @@ struct CampusNetworkCoordinatorTests {
         #expect(statusResult.providerID == .dorm)
         #expect(statusResult.session?.state == .offline)
         #expect(await provider.loginCount == 1)
-        try FileManager.default.removeItem(at: lockURL)
+    }
+
+    @Test("cancelled and expired waiters leave the queue without starting authentication")
+    func cancelledAndExpiredWaiters() async {
+        let provider = CoordinatorStubProvider(.dorm, holdSession: true)
+        let broker = CoordinatorCredentialBroker()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider], credentialBroker: broker,
+            operationWaitTimeout: .milliseconds(300)
+        )
+        let first = Task {
+            await coordinator.login(context: context(dorm: true), username: "first")
+        }
+        await provider.waitUntilSessionStarted()
+        let cancelled = Task {
+            await coordinator.login(context: context(dorm: true), username: "cancelled")
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        cancelled.cancel()
+        #expect(await cancelled.value.errorCode == "OPERATION_IN_PROGRESS")
+        let expired = await coordinator.login(context: context(dorm: true), username: "expired")
+        #expect(expired.errorCode == "OPERATION_IN_PROGRESS")
+        #expect(await broker.readCount == 0)
+        await provider.releaseHeldSession()
+        #expect(await first.value.outcome == .succeeded)
+        let next = await coordinator.login(context: context(dorm: true), username: "next")
+        #expect(next.outcome == .succeeded)
+        #expect(await provider.loginUsernames == ["first", "next"])
+    }
+
+    @Test("queued logins retain FIFO order after the operation slot is released")
+    func queuedLoginsRetainArrivalOrder() async {
+        let provider = CoordinatorStubProvider(.dorm, holdSession: true)
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider], credentialBroker: CoordinatorCredentialBroker()
+        )
+        let first = Task {
+            await coordinator.login(context: context(dorm: true), username: "first")
+        }
+        await provider.waitUntilSessionStarted()
+        let second = Task {
+            await coordinator.login(context: context(dorm: true), username: "second")
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        let third = Task {
+            await coordinator.login(context: context(dorm: true), username: "third")
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        await provider.releaseHeldSession()
+        #expect(await first.value.outcome == .succeeded)
+        #expect(await second.value.outcome == .succeeded)
+        #expect(await third.value.outcome == .succeeded)
+        #expect(await provider.loginUsernames == ["first", "second", "third"])
+    }
+
+    @Test("external lock contention waits for release and respects the timeout")
+    func externalLockRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let lockURL = directory.appendingPathComponent("authentication.lock")
+        let holder = try ExternalFileLockHolder(lockURL: lockURL)
+        defer { holder.stop() }
+        let provider = CoordinatorStubProvider(.dorm)
+        let broker = CoordinatorCredentialBroker()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider], credentialBroker: broker,
+            authenticationLockURL: lockURL, operationWaitTimeout: .milliseconds(600)
+        )
+        let blocked = await coordinator.login(context: context(dorm: true), username: "expired")
+        #expect(blocked.errorCode == "OPERATION_IN_PROGRESS")
+        #expect(await broker.readCount == 0)
+        let waiting = Task {
+            await coordinator.login(context: context(dorm: true), username: "released")
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        holder.stop()
+        #expect(await waiting.value.outcome == .succeeded)
+        #expect(await provider.loginUsernames == ["released"])
     }
 
     @Test("provider backoff is independent, follows 2/5/10/15 minutes, and clamps jitter to 15 percent")
@@ -496,10 +607,6 @@ struct CampusNetworkCoordinatorTests {
         #expect(await provider.loginCount == 1)
     }
 
-    private func testOperationLockURL() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("szu-coordinator-\(UUID()).lock")
-    }
-
     private func runSingle(
         providerID: CampusProviderID,
         settings: CampusCoordinatorSettings,
@@ -558,12 +665,14 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
     private let session: ProviderSessionState
     private let loginResult: ProviderAuthResult
     private var holdSession: Bool
+    private let exactOnlineRecordPresent: Bool?
     private let onlineDeviceCount: Int?
     private let onlineDeviceLimit: Int?
     private var sessionStarted = false
     private var startWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseWaiter: CheckedContinuation<Void, Never>?
     private(set) var loginCount = 0
+    private(set) var loginUsernames: [String] = []
     private(set) var logoutCount = 0
     private(set) var cancelledGenerations: [UInt64] = []
 
@@ -572,6 +681,7 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
         session: ProviderSessionState = .offline,
         loginResult: ProviderAuthResult? = nil,
         holdSession: Bool = false,
+        exactOnlineRecordPresent: Bool? = nil,
         onlineDeviceCount: Int? = nil,
         onlineDeviceLimit: Int? = nil
     ) {
@@ -585,6 +695,7 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
             clientIP: "198.51.100.27"
         )
         self.holdSession = holdSession
+        self.exactOnlineRecordPresent = exactOnlineRecordPresent
         self.onlineDeviceCount = onlineDeviceCount
         self.onlineDeviceLimit = onlineDeviceLimit
     }
@@ -620,6 +731,7 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
         return ProviderSessionResult(
             state: session,
             accountMatch: session == .online ? .matches : .unknown,
+            exactOnlineRecordPresent: exactOnlineRecordPresent,
             clientIP: probe.clientIP,
             onlineDeviceCount: onlineDeviceCount,
             onlineDeviceLimit: onlineDeviceLimit,
@@ -634,6 +746,7 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
         credential: CredentialHandle
     ) async -> ProviderAuthResult {
         loginCount += 1
+        loginUsernames.append(username)
         return loginResult
     }
 

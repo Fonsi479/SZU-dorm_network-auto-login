@@ -89,7 +89,7 @@ struct PortalProtocolTests {
         }
     }
 
-    @Test("unreadable or malformed Dorm online-list fails closed with unknown count")
+    @Test("an unreadable Dorm online-list leaves the count unknown, not the session")
     func onlineListUnknownCountFailsClosed() async {
         var configuration = AppConfiguration.default
         configuration.auth.accountPrefix = ",1,"
@@ -102,8 +102,13 @@ struct PortalProtocolTests {
             transport: unreadable,
             logger: AppLogger(fileURL: temporaryLogURL())
         ).sessionStatus(username: "student", sourceIP: sourceIP)
-        #expect(unreadableStatus.state == .unknown)
-        #expect(unreadableStatus.errorCode == "SESSION_UNKNOWN")
+        // chkstatus authoritatively declared this session offline. Only the
+        // device count is unknowable, and `onlineDeviceCount == nil` says so;
+        // collapsing both into an unknown session left an offline Mac unable
+        // to log in at all, because the portal only enumerates devices for an
+        // online IP. The coordinator owns the policy for an uncountable list.
+        #expect(unreadableStatus.state == .offline)
+        #expect(unreadableStatus.errorCode == nil)
         #expect(unreadableStatus.exactOnlineRecordPresent == nil)
         #expect(unreadableStatus.onlineDeviceCount == nil)
         #expect(unreadableStatus.onlineDeviceLimit == 3)
@@ -117,6 +122,7 @@ struct PortalProtocolTests {
             transport: malformed,
             logger: AppLogger(fileURL: temporaryLogURL())
         ).sessionFact(username: "student", sourceIP: sourceIP)
+        #expect(malformedFact.exactOnlineRecordPresent == nil)
         #expect(malformedFact.onlineDeviceCount == nil)
         #expect(malformedFact.onlineDeviceLimit == 3)
 
@@ -129,6 +135,7 @@ struct PortalProtocolTests {
             transport: missingAccount,
             logger: AppLogger(fileURL: temporaryLogURL())
         ).sessionFact(username: "student", sourceIP: sourceIP)
+        #expect(missingAccountFact.exactOnlineRecordPresent == nil)
         #expect(missingAccountFact.onlineDeviceCount == nil)
 
         let overLimitRecords = (0..<4).map { index in
@@ -143,7 +150,7 @@ struct PortalProtocolTests {
             transport: overLimit,
             logger: AppLogger(fileURL: temporaryLogURL())
         ).sessionFact(username: "student", sourceIP: sourceIP)
-        #expect(overLimitFact.onlineDeviceCount == 3)
+        #expect(overLimitFact.onlineDeviceCount == 4)
     }
 
     @Test("exact local session remains distinct from same-account remote sessions")
@@ -329,11 +336,53 @@ struct PortalProtocolTests {
         #expect(transport.responses.isEmpty)
     }
 
+    @Test("an unavailable portal cannot confirm a session using the requested identity as evidence")
+    func unavailablePortalWithoutVerifiedIdentity() async {
+        let incomplete = response(#"dr1002({"result":1});"#)
+        let unavailable = response("", status: 503)
+        let transport = QueueTransport(responses: [
+            unavailable, incomplete, unavailable, incomplete, unavailable,
+            incomplete, unavailable, incomplete, unavailable,
+        ])
+        let client = DrCOMClient(configuration: .default, transport: transport, logger: AppLogger(fileURL: temporaryLogURL()))
+        let provider = DormDrCOMProvider(client: client)
+        let context = CampusNetworkContext(
+            generation: 0, sourceIP: sourceIP, sourceRouteBound: true, dormPortalIdentityVerified: true
+        )
+        let result = await provider.login(
+            context, probe: await provider.probeEnvironment(context),
+            username: "student", credential: CredentialHandle("fixture")
+        )
+        #expect(result.errorCode == "NET_SERVICE_UNAVAILABLE")
+        #expect(result.retryable)
+        #expect(transport.requests.filter { $0.url.path.hasSuffix("/login") }.count == 1)
+        #expect(transport.responses.isEmpty)
+    }
+
     @Test("JSONP classifier accepts numeric and string results")
     func classifierAcceptsNumericAndStringResults() {
         #expect(PortalResponseClassifier.success(PortalCodec.parseJSONP("cb({\"result\":1});")) == true)
         #expect(PortalResponseClassifier.success(PortalCodec.parseJSONP("cb({\"result\":\"1\"});")) == true)
         #expect(PortalResponseClassifier.success(PortalCodec.parseJSONP("cb({\"result\":0,\"msg\":\"失败\"});")) == false)
+    }
+
+    @Test("a 503 can precede a delayed online session after logout")
+    func delayedSessionAfterServiceUnavailable() async {
+        let offline = response(#"dr1002({"result":0});"#)
+        let noList = response("", status: 503)
+        let online = response(#"dr1002({"result":1,"uid":"student","ss5":"172.24.59.154"});"#)
+        let transport = QueueTransport(responses: [
+            response("", status: 503),
+            offline, noList, offline, noList, offline, noList, online, noList,
+        ])
+        let result = await DrCOMClient(
+            configuration: .default, transport: transport, logger: AppLogger(fileURL: temporaryLogURL())
+        ).login(username: "student", password: "fixture", knownSourceIP: sourceIP)
+
+        #expect(result.reason == "session_verified")
+        #expect(transport.requests.filter { $0.url.path.hasSuffix("/login") }.count == 1)
+        #expect(transport.requests.first?.referer == "http://172.30.255.42/")
+        #expect(transport.responses.isEmpty)
     }
 }
 
@@ -341,6 +390,7 @@ private final class QueueTransport: HTTPTransporting {
     struct Request {
         var url: URL
         var query: [String: String]
+        var referer: String?
     }
 
     var responses: [HTTPResponse]
@@ -357,7 +407,7 @@ private final class QueueTransport: HTTPTransporting {
         timeout: TimeInterval,
         sourceIP: String?
     ) async throws -> HTTPResponse {
-        requests.append(Request(url: url, query: query))
+        requests.append(Request(url: url, query: query, referer: headers["Referer"]))
         guard !responses.isEmpty else { throw SZUNetError.network("fixture_exhausted") }
         return responses.removeFirst()
     }

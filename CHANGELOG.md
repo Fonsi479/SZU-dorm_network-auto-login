@@ -7,6 +7,16 @@
 - The Windows overview, account settings and diagnostics now use a local TypeScript interface with light and dark themes.
 - The GUI uses Microsoft Edge WebView2 Evergreen Runtime. The JSON CLI can run independently of WebView2.
 
+### Shared Rust Core & Reliability Hardening
+
+- Aligned Dorm Dr.COM login/logout/error handling in `rust/core` with SZU's deployed gateway (`172.30.255.42` `a41/a43/a44/a78.js` + `loadConfig`):
+  - Completed official Portal 4.1.3 login parameters (`jsVersion`, `terminal_type`, `lang`, anti-cache nonce `v`, `wlan_user_ipv6`, `wlan_ac_ip`, `wlan_ac_name`) while keeping local MAC unguessed.
+  - Replaced boolean `ret_code` parsing with integer `a43.js` semantics (`ret_code=2` already-online verification, `ret_code=3/5/6/7/8` retryable busy/timeout, `ret_code=998` incomplete params) and full `a78.js` Radius error mapping (`userid error1/2/3`, `auth error4/5/9/80/99/198/199`, `set_onlinet error`, `In use`, `ErrCode=04/05/09/85/94`, `User dial-in so soon`).
+  - Added read-only `/eportal/portal/err_code` lookup when `ret_code` is `1` or `4` with an empty `msg`.
+  - Widened logout offline-confirmation schedule to ~4.5s (matching official 5s async `mac/unbind`), added immediate post-unbind offline check before redundant `/eportal/portal/logout`, and defaulted `/a79.htm` and `/drcom/chkstatus` to port 80 across both platforms.
+- Consolidated shared pure logic into `rust/core` (`redact.rs`, `cli.rs`, `config.rs`, `coordinator.clear_safety_state`) and removed duplicated Swift/Python regex redaction and CLI validation logic.
+- Synced all macOS & Windows bugfixes from `main` (operation-slot queueing and outer task cancellation, password/settings save clearing fatal/backoff fuse, dynamic legacy config hot-reload, Teaching SRun `E2553` & same-host HTTPS redirect support, non-blocking detector probes, symlink-safe authentication lock, and untruncated diagnostic logs).
+
 ## 2.0.0-beta.1 - 2026-07-28
 
 ### Added

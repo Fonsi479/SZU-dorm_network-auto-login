@@ -33,85 +33,33 @@ public struct SZUNETManagementView: View {
                     secondaryGrid(horizontal: proxy.size.width >= 760)
                     securityBoundaryCard
                 }
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 24)
                 .padding(.vertical, 24)
-                .frame(maxWidth: 1_190, alignment: .topLeading)
+                .frame(maxWidth: 1_120, alignment: .topLeading)
                 .frame(maxWidth: .infinity, alignment: .top)
             }
         }
         .background(CampusTheme.canvas)
         .task { await model.load() }
-        .overlay {
-            if model.showsVisualDeviceLimitConfirmation {
-                visualDeviceLimitConfirmation
-            }
-        }
         .sheet(isPresented: $showsAccountMaintenance) {
             accountMaintenanceSheet
         }
         .sheet(isPresented: $showsSecurityBoundary) {
             securityBoundarySheet
         }
-        .alert(
-            "在线设备已达上限",
-            isPresented: Binding(
-                get: {
-                    !model.showsVisualDeviceLimitConfirmation
-                        && model.forceLoginProvider != nil
-                },
-                set: { presented in
-                    if !presented { model.cancelForceLogin() }
-                }
-            )
-        ) {
-            Button("取消", role: .cancel) { model.cancelForceLogin() }
-            Button("强制切换", role: .destructive) { model.confirmForceLogin() }
-        } message: {
-            Text("当前账号已有 3 台设备在线。本次普通登录已阻止；确认后将由校园网服务端选择一台旧设备下线。")
-        }
-    }
-
-    /// SwiftUI system alerts are not captured by an offscreen `NSHostingView`.
-    /// Render the same confirmation as a fixture-only overlay so light/dark
-    /// visual acceptance proves the warning copy and both choices are present.
-    private var visualDeviceLimitConfirmation: some View {
-        ZStack {
-            Color.black.opacity(0.32)
-                .ignoresSafeArea()
-
-            VStack(alignment: .leading, spacing: 16) {
-                Label("在线设备已达上限", systemImage: "exclamationmark.triangle.fill")
-                    .font(.headline)
-                    .foregroundStyle(CampusTheme.warning)
-                Text("当前账号已有 3 台设备在线。本次普通登录已阻止；确认后将由校园网服务端选择一台旧设备下线。")
-                    .font(.body)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Spacer()
-                    Button("取消") { model.cancelForceLogin() }
-                    Button("强制切换", role: .destructive) { model.confirmForceLogin() }
-                        .buttonStyle(.borderedProminent)
-                }
-            }
-            .padding(22)
-            .frame(width: 430)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
-        }
-        .accessibilityElement(children: .contain)
     }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 14) {
             Image(systemName: "globe")
-                .font(.system(size: 29, weight: .medium))
-                .foregroundStyle(CampusTheme.accent)
-                .frame(width: 38, height: 38)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 32)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("校园网")
-                    .font(.system(size: 24, weight: .bold))
-                Text("登录、自动登录和连通性检测由内置开源 SZUNET Runtime 安全执行")
+                    .font(.system(size: 24, weight: .semibold))
+                Text("管理连接状态、自动登录与设备")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -170,7 +118,6 @@ public struct SZUNETManagementView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(CampusTheme.border, lineWidth: 1)
         }
-        .shadow(color: CampusTheme.shadow, radius: 9, y: 3)
     }
 
     private var currentStatusColumn: some View {
@@ -295,9 +242,13 @@ public struct SZUNETManagementView: View {
 
             HStack(spacing: 12) {
                 Button {
-                    model.run(.login, provider: model.selectedProvider)
+                    if model.teachingSetupRequired {
+                        showsAccountMaintenance = true
+                    } else {
+                        model.run(.login, provider: model.selectedProvider)
+                    }
                 } label: {
-                    Label("登录校园网", systemImage: "scope")
+                    Label(model.teachingSetupRequired ? "设置教学区登录" : "登录校园网", systemImage: "scope")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(CampusFilledButtonStyle(color: CampusTheme.success))
@@ -315,7 +266,7 @@ public struct SZUNETManagementView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "info.circle")
                     .foregroundStyle(.secondary)
-                Text("退出仅用于已验证的宿舍区会话；Teaching 退出在现场验证前仍安全阻止。")
+                Text("教学区手动退出前会暂停自动登录；仅在本机账号与会话核对通过后发送一次退出请求。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -504,7 +455,7 @@ public struct SZUNETManagementView: View {
 
             CampusStatusRow(label: "网络区域", value: model.networkRegionText)
             CampusStatusRow(label: "登录状态", value: model.sessionText)
-            CampusStatusRow(label: "在线设备", value: model.onlineDeviceText)
+            CampusStatusRow(label: "门户报告的在线设备", value: model.onlineDeviceText)
             CampusStatusRow(label: "自动登录", value: model.automaticText)
             CampusStatusRow(label: "最近检测", value: model.lastCheckedText)
             CampusStatusRow(label: "IP 地址", value: "—")
@@ -567,12 +518,22 @@ public struct SZUNETManagementView: View {
                         account: $model.dormAccount,
                         password: $model.dormPassword
                     )
-                    providerEditor(
-                        title: "教学区 Teaching",
-                        enabled: $model.teachingEnabled,
-                        account: $model.teachingAccount,
-                        password: $model.teachingPassword
-                    )
+                    VStack(alignment: .leading, spacing: 11) {
+                        Toggle("教学区 Teaching · SZU_WLAN", isOn: $model.teachingEnabled)
+                            .font(.headline)
+                        Toggle("复用宿舍区账号和密码", isOn: $model.teachingUsesDormCredentials)
+                        if model.teachingUsesDormCredentials {
+                            Text("登录时使用已保存的宿舍区账号和密码，无需重复填写。修改宿舍区密码后，教学区也会使用新密码。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            TextField("教学区账号", text: $model.teachingAccount)
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("新密码（留空则不修改）", text: $model.teachingPassword)
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    .campusCard(minHeight: 0)
 
                     Text(model.credentialDisclosure)
                         .font(.caption)
@@ -638,7 +599,7 @@ public struct SZUNETManagementView: View {
             )
             CampusBoundaryRow(
                 title: "Teaching 安全门控",
-                detail: "未经现场验证的 Teaching 退出继续返回 SRUN_LOGOUT_DISABLED，不发送退出请求。"
+                detail: "Teaching 退出要求可信门户、当前 Wi-Fi 源地址与账号一致；退出后必须由门户确认离线。"
             )
 
             Spacer()
@@ -663,15 +624,12 @@ final class SZUNETManagementModel: ObservableObject {
     @Published var dormAccount = ""
     @Published var dormPassword = ""
     @Published var teachingEnabled = false
+    @Published var teachingUsesDormCredentials = false
     @Published var teachingAccount = ""
     @Published var teachingPassword = ""
     @Published var isWorking = false
     @Published var message: String?
     @Published var recentOperations: [CampusRecentOperation] = []
-    /// Selected provider awaiting explicit confirmation after a normal login
-    /// was blocked by the Dorm three-device limit.
-    @Published private(set) var forceLoginProvider: SZUNETCommandProvider?
-
     init(runtime: SZUNETEmbeddedRuntime) {
         self.runtime = runtime
         isVisualReference = false
@@ -698,10 +656,6 @@ final class SZUNETManagementModel: ObservableObject {
             onlineDeviceLimit: 3,
             observedAt: Date()
         )
-        // The deterministic visual fixture represents the exact safety state
-        // this release adds: this Mac is offline, the account is at 3/3, and
-        // the ordinary login has stopped pending explicit confirmation.
-        forceLoginProvider = .dorm
         ownership = CampusAutomationOwnershipSnapshot(
             currentOwner: CampusAutomationHost(
                 hostID: "com.local.CodexQuotaBar",
@@ -725,10 +679,6 @@ final class SZUNETManagementModel: ObservableObject {
 
     static func visualReference() -> SZUNETManagementModel {
         SZUNETManagementModel(visualReference: true)
-    }
-
-    var showsVisualDeviceLimitConfirmation: Bool {
-        isVisualReference && forceLoginProvider != nil
     }
 
     var statusTone: CampusVisualTone {
@@ -759,6 +709,7 @@ final class SZUNETManagementModel: ObservableObject {
 
     var currentStatusTitle: String {
         if isWorking { return "正在检查校园网状态" }
+        if teachingSetupRequired { return "教学区登录尚未设置" }
         if let code = visibleErrorCode { return friendlyErrorTitle(code) }
         return switch result?.sessionState {
         case .online: "校园网已连接"
@@ -769,6 +720,9 @@ final class SZUNETManagementModel: ObservableObject {
     }
 
     var currentStatusDetail: String {
+        if teachingSetupRequired {
+            return "请启用教学区登录；账号密码与宿舍区相同时，可直接选择复用。"
+        }
         if let code = visibleErrorCode { return friendlyErrorDetail(code) }
         return switch result?.sessionState {
         case .online: "当前会话已通过 Provider 验证，可以正常使用。"
@@ -783,13 +737,21 @@ final class SZUNETManagementModel: ObservableObject {
         }
     }
 
-    var technicalCode: String? { visibleErrorCode }
+    var technicalCode: String? {
+        if teachingSetupRequired {
+            return providerConfiguration.teaching.enabled ? "CFG_INVALID" : "PROVIDER_DISABLED"
+        }
+        return visibleErrorCode
+    }
 
     var guidanceTitle: String {
-        visibleErrorCode == nil ? "如何保持稳定？" : "如何解决？"
+        teachingSetupRequired || visibleErrorCode != nil ? "如何解决？" : "如何保持稳定？"
     }
 
     var guidanceSteps: [String] {
+        if teachingSetupRequired {
+            return ["点击“设置教学区登录”", "开启教学区，并选择复用宿舍区账号和密码", "保存设置后，由自动登录处理后续网络恢复"]
+        }
         if visibleErrorCode != nil {
             return ["确认校园网模块已经启用", "检查账号、Provider 与凭据设置", "刷新脱敏诊断并查看技术代码"]
         }
@@ -817,7 +779,7 @@ final class SZUNETManagementModel: ObservableObject {
     }
 
     var onlineDeviceText: String {
-        guard let count = result?.onlineDeviceCount else { return "待确认" }
+        guard let count = result?.onlineDeviceCount else { return "未知" }
         return "\(count)/\(result?.onlineDeviceLimit ?? 3)"
     }
 
@@ -845,6 +807,15 @@ final class SZUNETManagementModel: ObservableObject {
     var accountSummary: String {
         let enabledCount = [dormEnabled, teachingEnabled].filter { $0 }.count
         return enabledCount == 0 ? "尚未启用 Provider" : "已启用 \(enabledCount) 个 Provider"
+    }
+
+    // Use the saved configuration, not unsaved edits in the account sheet.
+    var teachingSetupRequired: Bool {
+        selectedProvider == .teaching && (
+            !providerConfiguration.teaching.enabled
+                || providerConfiguration.accountLabel(for: .teaching)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
     }
 
     var ownershipText: String {
@@ -897,36 +868,17 @@ final class SZUNETManagementModel: ObservableObject {
                     command,
                     provider: provider,
                     interactive: true,
-                    timeoutSeconds: 30
+                    timeoutSeconds: command.timeoutForUserAction(provider: provider)
                 )
                 result = completed
                 message = completed.errorCode ?? completed.outcome.rawValue
                 record(command: command, result: completed)
                 ownership = try? await runtime.ownershipSnapshot()
-                if command == .login,
-                   provider != .teaching,
-                   completed.outcome == .blocked,
-                   completed.errorCode == "AUTH_DEVICE_LIMIT" {
-                    forceLoginProvider = provider
-                }
             } catch {
                 message = String(describing: error)
                 recordFailure(title: command.failureTitle, detail: "操作未完成，请刷新诊断后重试。")
             }
         }
-    }
-
-    /// Consumes the pending warning before dispatching the one-shot force
-    /// command. A second confirmation tap therefore cannot issue another
-    /// request while the first operation is running.
-    func confirmForceLogin() {
-        guard let provider = forceLoginProvider else { return }
-        forceLoginProvider = nil
-        run(.forceLogin, provider: provider)
-    }
-
-    func cancelForceLogin() {
-        forceLoginProvider = nil
     }
 
     func setProbeInterval(_ interval: SZUNETProbeInterval) {
@@ -955,12 +907,19 @@ final class SZUNETManagementModel: ObservableObject {
         updated.dorm.accountLabel = dormAccount.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.teaching.enabled = teachingEnabled
         updated.teaching.accountLabel = teachingAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.teachingUsesDormCredentials = teachingUsesDormCredentials
+        if teachingEnabled, updated.accountLabel(for: .teaching).isEmpty {
+            let detail = teachingUsesDormCredentials ? "请先填写宿舍区账号。" : "请填写教学区账号。"
+            message = detail
+            recordFailure(title: "设置尚未保存", detail: detail)
+            return
+        }
         do {
             try await runtime.updateProviderConfiguration(updated)
             if !dormPassword.isEmpty {
                 try await runtime.savePassword(dormPassword, provider: .dorm)
             }
-            if !teachingPassword.isEmpty {
+            if !teachingUsesDormCredentials, !teachingPassword.isEmpty {
                 try await runtime.savePassword(teachingPassword, provider: .teaching)
             }
             dormPassword = ""
@@ -1032,13 +991,14 @@ final class SZUNETManagementModel: ObservableObject {
         dormEnabled = value.dorm.enabled
         dormAccount = value.dorm.accountLabel
         teachingEnabled = value.teaching.enabled
+        teachingUsesDormCredentials = value.teachingUsesDormCredentials
         teachingAccount = value.teaching.accountLabel
     }
 
     private func applyVisualCommand(_ command: SZUNETCommand, provider: SZUNETCommandProvider) {
         let now = Date()
         switch command {
-        case .login:
+        case .login, .forceLogin:
             result = SZUNETCommandResult(
                 requestId: UUID().uuidString,
                 outcome: .succeeded,
@@ -1051,13 +1011,12 @@ final class SZUNETManagementModel: ObservableObject {
                 probeIntervalSeconds: probeInterval.rawValue,
                 observedAt: now
             )
-        case .forceLogin:
+        case .logout:
             result = resultReplacing(
-                session: .online,
+                session: .offline,
+                automaticEnabled: provider == .teaching ? false : automaticEnabled,
                 observedAt: now
             )
-        case .logout:
-            result = resultReplacing(session: .offline, observedAt: now)
         case .pause:
             result = resultReplacing(automaticEnabled: false, observedAt: now)
         case .resume:
@@ -1135,15 +1094,18 @@ final class SZUNETManagementModel: ObservableObject {
         case "ENV_PORTAL_IDENTITY_UNVERIFIED": "校园网门户尚未确认"
         case "ENV_SOURCE_ROUTE_UNVERIFIED": "校园网源路由尚未确认"
         case "AUTH_BAD_PASSWORD": "校园网账号或密码错误"
-        case "AUTH_DEVICE_LIMIT": "校园网设备数量已达上限"
         case "NET_CAMPUS_EGRESS_UNAVAILABLE": "校园网出口暂不可用"
         case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "当前 Provider 不支持强制切换"
         case "AUTH_NOT_CONFIRMED": "登录结果尚未确认"
         case "SESSION_ONLINE": "退出尚未确认"
+        case "SESSION_ACCOUNT_UNVERIFIED": "校园网在线账号未核对通过"
         case "SESSION_UNKNOWN": "校园网会话状态待确认"
         case "NET_TIMEOUT": "校园网服务响应超时"
+        case "NET_SERVICE_UNAVAILABLE": "宿舍网门户暂时不可用（HTTP 503）"
+        case "PROVIDER_BACKING_OFF": "校园网认证暂缓"
         case "SRUN_LOGOUT_DISABLED": "Teaching 退出尚未开放"
         case "AUTOMATION_OWNER_CONFLICT": "自动化所有权已经变化"
+        case "OPERATION_IN_PROGRESS": "校园网操作正在进行"
         default: "校园网操作未完成"
         }
     }
@@ -1158,15 +1120,18 @@ final class SZUNETManagementModel: ObservableObject {
         case "ENV_PORTAL_IDENTITY_UNVERIFIED": "未识别到受信任的校园网门户，本次认证没有继续。"
         case "ENV_SOURCE_ROUTE_UNVERIFIED": "未确认校园网源地址与路由，本次认证没有继续。"
         case "AUTH_BAD_PASSWORD": "请检查账号和密码，现有密码不会显示在界面中。"
-        case "AUTH_DEVICE_LIMIT": "账号已有 3 台设备在线，普通登录已阻止以避免挤下其他设备。确认后可请求服务端切换一台旧设备。"
         case "NET_CAMPUS_EGRESS_UNAVAILABLE": "门户仍保留本机在线记录，但绑定校园源地址的直连外网检测失败；已避免无效重复登录。"
         case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "强制切换仅适用于宿舍区 Dorm；Teaching 不会发送此请求。"
         case "AUTH_NOT_CONFIRMED": "认证请求已返回，但门户尚未确认当前账号在线。"
         case "SESSION_ONLINE": "退出请求已发送，但门户仍报告当前账号在线。"
+        case "SESSION_ACCOUNT_UNVERIFIED": "门户报告本机在线，但账号或设备与当前配置不一致；未发送登录或退出请求。"
         case "SESSION_UNKNOWN": "门户暂时无法给出可靠会话状态，请稍后刷新。"
         case "NET_TIMEOUT": "校园网门户响应超时；若网络已变化，请刷新状态确认最终结果。"
+        case "NET_SERVICE_UNAVAILABLE": "门户返回了 HTTP 503，随后仍未确认本机在线。可稍后点登录重试。"
+        case "PROVIDER_BACKING_OFF": "本轮未发送认证请求。开启自动登录后，客户端会在后续检查中重试。"
         case "SRUN_LOGOUT_DISABLED": "未经现场验证，不会发送 Teaching 退出请求。"
         case "AUTOMATION_OWNER_CONFLICT": "另一客户端持有自动化；本次自动认证没有读取凭据。"
+        case "OPERATION_IN_PROGRESS": "同一时刻只执行一次校园网操作；上一次操作还没结束，请稍后重试。"
         default: "请刷新状态并查看脱敏诊断中的技术代码。"
         }
     }
@@ -1256,12 +1221,11 @@ enum CampusVisualTone {
 }
 
 private enum CampusTheme {
-    static let canvas = dynamic(light: 0xF7F8FA, dark: 0x0D0F13)
-    static let surface = dynamic(light: 0xFFFFFF, dark: 0x1A1F27)
-    static let inset = dynamic(light: 0xF4F6FA, dark: 0x222834)
+    static let canvas = dynamic(light: 0xF5F5F7, dark: 0x17181C)
+    static let surface = dynamic(light: 0xFFFFFF, dark: 0x24262E)
+    static let inset = dynamic(light: 0xEEEFF3, dark: 0x2C2E36)
     static let border = dynamic(light: 0x000000, lightAlpha: 0.08, dark: 0xFFFFFF, darkAlpha: 0.10)
-    static let shadow = dynamic(light: 0x1B2436, lightAlpha: 0.08, dark: 0x000000, darkAlpha: 0.42)
-    static let accent = dynamic(light: 0x2476F2, dark: 0x64A0FF)
+    static let accent = dynamic(light: 0x5965D8, dark: 0x9AA5FF)
     static let success = dynamic(light: 0x20A53A, dark: 0x42D36C)
     static let warning = dynamic(light: 0xF08316, dark: 0xFFA340)
     static let error = dynamic(light: 0xD93D36, dark: 0xFF6B60)
@@ -1478,7 +1442,6 @@ private extension View {
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .strokeBorder(CampusTheme.border, lineWidth: 1)
             }
-            .shadow(color: CampusTheme.shadow, radius: 8, y: 2)
     }
 }
 
@@ -1498,7 +1461,7 @@ private extension SZUNETCommand {
         case .status: "状态已刷新"
         case .check: "网络检查已完成"
         case .login: "登录操作已完成"
-        case .forceLogin: "强制切换已完成"
+        case .forceLogin: "登录检查完成"
         case .logout: "退出操作已完成"
         case .pause: "自动登录已暂停"
         case .resume: "自动登录已开启"
@@ -1516,7 +1479,7 @@ private extension SZUNETCommand {
         case .status: "已读取最新校园网状态。"
         case .check: "网络区域与会话状态已经更新。"
         case .login: "请根据当前状态确认登录结果。"
-        case .forceLogin: "服务端已选择一台旧设备下线，请刷新状态确认结果。"
+        case .forceLogin: "已按当前校园网会话检查登录结果。"
         case .logout: "请根据当前状态确认退出结果。"
         case .pause, .resume: "自动化状态已经更新。"
         case .enableProbe, .disableProbe: "后台连通性监测状态已经更新。"
@@ -1538,7 +1501,7 @@ private extension SZUNETCommand {
     var failureTitle: String {
         switch self {
         case .login: "登录操作失败"
-        case .forceLogin: "强制切换失败"
+        case .forceLogin: "登录失败"
         case .logout: "退出操作失败"
         case .diagnostics: "诊断刷新失败"
         default: "校园网操作失败"

@@ -20,8 +20,17 @@ final class PortalSessionReader {
         return PortalSessionSnapshot(fact: fact, runtime: runtime, page: page)
     }
 
-    func verifyLogin(username: String, sourceIP: String) async -> Bool? {
-        await verify(username: username, sourceIP: sourceIP, logout: false)["confirmed"] as? Bool
+    func verifyLogin(
+        username: String,
+        sourceIP: String,
+        serviceUnavailable: Bool = false
+    ) async -> Bool? {
+        await verify(
+            username: username,
+            sourceIP: sourceIP,
+            logout: false,
+            serviceUnavailable: serviceUnavailable
+        )["confirmed"] as? Bool
     }
 
     func verifyLogout(username: String, sourceIP: String) async -> PortalSessionState {
@@ -29,10 +38,19 @@ final class PortalSessionReader {
         return PortalSessionState(rawValue: result["state"] as? String ?? "") ?? .unknown
     }
 
-    private func verify(username: String, sourceIP: String, logout: Bool) async -> [String: Any] {
+    private func verify(
+        username: String,
+        sourceIP: String,
+        logout: Bool,
+        serviceUnavailable: Bool = false
+    ) async -> [String: Any] {
         var observations: [String] = []
         while !Task.isCancelled {
-            let step = DormRust.call("verify_step", ["observations": observations, "logout": logout])
+            let step = DormRust.call("verify_step", [
+                "observations": observations,
+                "logout": logout,
+                "service_unavailable": serviceUnavailable,
+            ])
             guard let delay = step["delay_ms"] as? UInt64 else { return step }
             if delay > 0 {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return [:] }

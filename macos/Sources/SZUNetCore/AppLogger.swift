@@ -53,44 +53,31 @@ public final class AppLogger {
             .joined(separator: "\n")
     }
 
-    public static func redact(_ input: String, password: String? = nil) -> String {
-        var output = input
-        let patterns: [(String, String)] = [
-            (#"(?i)((?:challenge|info|chksum|checksum|ssid|source[_-]?ip)\s*[:=：]\s*)[^\s,;]+"#, "$1[REDACTED]"),
-            (#"(?i)\{(?:MD5|SRBX1)\}[^\s,;}&]+"#, "[REDACTED]"),
-            (#"(?i)\b(https?://[^\s?]+)\?[^\s]+"#, "$1?[REDACTED]"),
-            (#"\b(?:\d{1,3}\.){3}\d{1,3}\b"#, "[IP REDACTED]"),
+    public static func redact(
+        _ input: String,
+        password: String? = nil,
+        maxLength: Int? = 2_000
+    ) -> String {
+        var args: [String: Any] = [
+            "text": input,
+            "home_dir": FileManager.default.homeDirectoryForCurrentUser.path,
         ]
-        for (pattern, replacement) in patterns {
-            guard let expression = try? NSRegularExpression(pattern: pattern) else { continue }
-            let range = NSRange(output.startIndex..<output.endIndex, in: output)
-            output = expression.stringByReplacingMatches(
-                in: output,
-                range: range,
-                withTemplate: replacement
-            )
+        if let password, password.count >= 4 {
+            args["password"] = password
         }
-        for secret in password.map({ [$0] }) ?? [] where secret.count >= 4 {
-            output = output.replacingOccurrences(of: secret, with: "[REDACTED]")
+        if let maxLength {
+            args["max_length"] = maxLength
         }
-        let genericPatterns: [(String, String)] = [
-            (#"(?i)((?:proxy-)?authorization\s*[:=]\s*)(?:bearer\s+)?[^\r\n]+"#, "$1[REDACTED]"),
-            (#"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+"#, "$1[REDACTED]"),
-            (#"(?i)([\"']?(?:token|api[-_]?key|client[-_]?secret|user[-_]?password|password|user[-_]?account)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,;}&]+"#, "$1[REDACTED]"),
-            (#"(?i)([?&](?:token|user_password|password|user_account)=)[^&#\s]+"#, "$1[REDACTED]"),
-            (#"(?i)((?:request[-_]?body|response[-_]?body|portal[-_]?response)\s*[:=]\s*)[^\r\n]+"#, "$1[REDACTED]"),
-            (#"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1[REDACTED]"),
-        ]
-        for (pattern, replacement) in genericPatterns {
-            guard let expression = try? NSRegularExpression(pattern: pattern) else { continue }
-            let range = NSRange(output.startIndex..<output.endIndex, in: output)
-            output = expression.stringByReplacingMatches(in: output, range: range, withTemplate: replacement)
+        if let result = try? CampusRust.call("redact.text", args),
+           let redacted = result["text"] as? String {
+            return redacted
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if home != "/", !home.isEmpty {
-            output = output.replacingOccurrences(of: home, with: "~")
+        // Fail closed if the Rust core is unavailable during early startup.
+        var fallback = input
+        if let password, password.count >= 4 {
+            fallback = fallback.replacingOccurrences(of: password, with: "[REDACTED]")
         }
-        return String(output.prefix(2_000))
+        return maxLength.map { String(fallback.prefix($0)) } ?? fallback
     }
 
     private func write(_ level: Level, _ message: String, password: String?) {

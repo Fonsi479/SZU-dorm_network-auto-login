@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var dormPassword = ""
     @State private var teachingPassword = ""
     @State private var errorMessage = ""
+    @State private var isSaving = false
 
     let passwordSaved: Bool
     let configurationPath: String
@@ -15,7 +16,7 @@ struct SettingsView: View {
         CampusProductConfiguration,
         String?,
         String?
-    ) throws -> Void
+    ) async throws -> Void
     let onCancel: () -> Void
 
     init(
@@ -28,7 +29,7 @@ struct SettingsView: View {
             CampusProductConfiguration,
             String?,
             String?
-        ) throws -> Void,
+        ) async throws -> Void,
         onCancel: @escaping () -> Void
     ) {
         _configuration = State(initialValue: configuration)
@@ -68,8 +69,10 @@ struct SettingsView: View {
                 Spacer()
                 Button("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("保存", action: save)
+                    .disabled(isSaving)
+                Button(isSaving ? "正在保存…" : "保存", action: save)
                     .keyboardShortcut(.defaultAction)
+                    .disabled(isSaving)
             }
             .padding(16)
         }
@@ -214,16 +217,25 @@ struct SettingsView: View {
     }
 
     private func save() {
-        do {
-            errorMessage = ""
-            try onSave(
-                configuration,
-                providerConfiguration,
-                dormPassword.isEmpty ? nil : dormPassword,
-                teachingPassword.isEmpty ? nil : teachingPassword
-            )
-        } catch {
-            errorMessage = "请检查上方设置后重试：\(error.localizedDescription)"
+        guard !isSaving else { return }
+        isSaving = true
+        errorMessage = ""
+        let currentConfiguration = configuration
+        let currentProviderConfiguration = providerConfiguration
+        let nextDormPassword = dormPassword.isEmpty ? nil : dormPassword
+        let nextTeachingPassword = teachingPassword.isEmpty ? nil : teachingPassword
+        Task { @MainActor in
+            defer { isSaving = false }
+            do {
+                try await onSave(
+                    currentConfiguration,
+                    currentProviderConfiguration,
+                    nextDormPassword,
+                    nextTeachingPassword
+                )
+            } catch {
+                errorMessage = "请检查上方设置后重试：\(error.localizedDescription)"
+            }
         }
     }
 

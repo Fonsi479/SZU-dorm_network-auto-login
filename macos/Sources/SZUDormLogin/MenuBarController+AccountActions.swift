@@ -4,9 +4,6 @@ import SZUNetCore
 @MainActor
 extension MenuBarController {
     @objc func loginNow() {
-        if !model.passwordSaved {
-            guard promptForPassword(title: "首次登录需要密码") else { return }
-        }
         model.loginNow()
     }
 
@@ -94,10 +91,14 @@ extension MenuBarController {
     }
 
     @objc func changePassword() {
-        _ = promptForPassword(title: "修改校园网密码")
+        promptForPassword(title: "修改校园网密码", providerID: .dorm, retryLoginAfterSave: false)
     }
 
-    func promptForPassword(title: String) -> Bool {
+    func promptForPassword(
+        title: String,
+        providerID: CampusProviderID = .dorm,
+        retryLoginAfterSave: Bool = false
+    ) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = "密码将直接保存到 macOS 钥匙串，不会写入配置或日志。"
@@ -109,21 +110,26 @@ extension MenuBarController {
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
-        do {
-            try model.savePassword(field.stringValue)
-            present(
-                result: LoginActionResult(
-                    outcome: .unchanged,
-                    title: "密码已保存",
-                    detail: "已写入 macOS 钥匙串。"
-                ),
-                showAlert: false
-            )
-            return true
-        } catch {
-            showError(title: "保存密码失败", detail: error.localizedDescription)
-            return false
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let password = field.stringValue
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.model.savePasswordAsync(password, providerID: providerID)
+                self.present(
+                    result: LoginActionResult(
+                        outcome: .unchanged,
+                        title: "密码已保存",
+                        detail: "已写入 macOS 钥匙串。"
+                    ),
+                    showAlert: false
+                )
+                if retryLoginAfterSave {
+                    self.model.loginNow()
+                }
+            } catch {
+                self.showError(title: "保存密码失败", detail: error.localizedDescription)
+            }
         }
     }
 }

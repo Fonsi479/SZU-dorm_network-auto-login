@@ -6,7 +6,8 @@ enum PortalRequestBuilder {
         username: String,
         password: String,
         sourceIP: String,
-        macAddress: String = ""
+        macAddress: String = "",
+        nonce: String = ""
     ) -> [String: String] {
         DormRust.call("login_params", [
             "callback": configuration.auth.callback,
@@ -15,7 +16,24 @@ enum PortalRequestBuilder {
             "username": username,
             "password": password,
             "source_ip": sourceIP,
-            "mac": macAddress
+            "mac": macAddress,
+            "js_version": configuration.auth.logoutJSVersion,
+            "v": nonce
+        ]) as? [String: String] ?? [:]
+    }
+
+    static func errCode(
+        configuration: AppConfiguration,
+        sourceIP: String,
+        macAddress: String = "",
+        nonce: String = ""
+    ) -> [String: String] {
+        DormRust.call("err_code_params", [
+            "callback": "dr1005",
+            "ip": sourceIP,
+            "mac": macAddress,
+            "js_version": configuration.auth.logoutJSVersion,
+            "v": nonce
         ]) as? [String: String] ?? [:]
     }
 
@@ -24,7 +42,8 @@ enum PortalRequestBuilder {
         account: String,
         fact: PortalSessionFact,
         jsVersion: String,
-        stripISPSuffix: Bool
+        stripISPSuffix: Bool,
+        nonce: String = ""
     ) -> [String: String] {
         DormRust.call("unbind_params", [
             "callback": configuration.auth.callback,
@@ -32,14 +51,17 @@ enum PortalRequestBuilder {
             "server_mac": fact.mac,
             "terminal": ["ip": fact.ip, "js_version": jsVersion],
             "strip_isp_suffix": stripISPSuffix,
-            "uppercase_mac": true
+            "uppercase_mac": true,
+            "v": nonce,
+            "lang": "zh"
         ]) as? [String: String] ?? [:]
     }
 
     static func portalLogout(
         configuration: AppConfiguration,
         terminal: PortalTerminalParameters,
-        runtime: PortalRuntimeSettings? = nil
+        runtime: PortalRuntimeSettings? = nil,
+        nonce: String = ""
     ) -> [String: String] {
         DormRust.call("logout_params", [
             "callback": configuration.auth.logoutCallback,
@@ -54,7 +76,9 @@ enum PortalRequestBuilder {
                 "wlan_ac_name": terminal.wlanACName,
                 "js_version": terminal.jsVersion
             ],
-            "uppercase_mac": true
+            "uppercase_mac": true,
+            "v": nonce,
+            "lang": "zh"
         ]) as? [String: String] ?? [:]
     }
 }

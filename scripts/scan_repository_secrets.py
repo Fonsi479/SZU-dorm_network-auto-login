@@ -43,6 +43,15 @@ FORBIDDEN_NAMES = {
     "credentials.json",
 }
 FORBIDDEN_SUFFIXES = {".key", ".pem", ".p12", ".pfx", ".mobileprovision"}
+# These two checked-in UI test inputs are deliberately synthetic. Limit the
+# exception to their exact matches and owning test path, including old blobs;
+# other matches in the same file must still fail the scan.
+SYNTHETIC_TEST_MATCHES = {
+    "macos/Tests/SZUNETEmbeddedTests/SZUNETEmbeddedRuntimeTests.swift": frozenset({
+        b'Password = "' + b'unused-field-before-toggle',
+        b'Password = "' + b'fixture-independent-password',
+    }),
+}
 
 
 @dataclass(frozen=True)
@@ -62,8 +71,12 @@ def is_runtime_secret_filename(path: Path) -> bool:
 
 def scan_data(data: bytes, label: str) -> list[Finding]:
     findings: list[Finding] = []
+    path = label.removeprefix("history:").rsplit("@", 1)[0] if label.startswith("history:") else label
     for rule, pattern in PATTERNS:
-        if pattern.search(data):
+        if any(
+            rule != "labeled-secret" or match.group() not in SYNTHETIC_TEST_MATCHES.get(path, ())
+            for match in pattern.finditer(data)
+        ):
             findings.append(Finding(rule, label))
     return findings
 

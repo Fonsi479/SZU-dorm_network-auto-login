@@ -61,6 +61,13 @@ final class AppAutomationOwnership {
         do {
             let current = try store.ownershipSnapshot(for: descriptor.hostID)
             if current.isCurrentHostOwner {
+                if descriptor.supportsOwnershipProtocol,
+                   current.currentOwner?.supportsOwnershipProtocol == false {
+                    _ = try store.refreshOwnerCapability(
+                        hostID: descriptor.hostID,
+                        supportsOwnershipProtocol: true
+                    )
+                }
                 snapshot = try store.setOwnerRunning(true, hostID: descriptor.hostID)
                 lastError = nil
                 return true

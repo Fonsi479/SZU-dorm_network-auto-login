@@ -1,7 +1,10 @@
 //! In-process protocol engine. Platform adapters own sockets, clocks and credentials.
+mod cli;
+mod config;
 mod coordinator;
 mod dorm;
 mod environment;
+mod redact;
 mod scheduler;
 mod teaching;
 
@@ -51,9 +54,12 @@ fn handle(bytes: &[u8]) -> Result<Value, String> {
     }
     let (module, operation) = op.split_once('.').ok_or("CORE_UNKNOWN_OPERATION")?;
     match module {
+        "cli" => cli::dispatch(operation, args),
+        "config" => config::dispatch(operation, args),
         "coordinator" => coordinator::dispatch(operation, args),
         "dorm" => dorm::dispatch(operation, args),
         "environment" => environment::dispatch(operation, args),
+        "redact" => redact::dispatch(operation, args),
         "scheduler" => scheduler::dispatch(operation, args),
         "teaching" => teaching::dispatch(operation, args),
         _ => Err("CORE_UNKNOWN_OPERATION".into()),

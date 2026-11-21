@@ -92,13 +92,30 @@ class TeachingSRunProviderTests(unittest.TestCase):
         result = provider.session_status(self.context(), probe, "synthetic")
         self.assertEqual(result.state, SessionState.UNKNOWN)
 
-    def test_logout_is_disabled_without_request(self) -> None:
-        transport = QueueTransport([])
-        provider = TeachingSRunProvider(transport)
+    def test_logout_verifies_session_and_requires_confirmed_offline(self) -> None:
+        transport = QueueTransport(
+            [
+                b'_szu_cb_1({"error":"ok","user_name":"synthetic","online_ip":"198.51.100.27"});',
+                b'_szu_cb_2({"res":"ok"});',
+                b'_szu_cb_3({"error":"not_online_error"});',
+            ]
+        )
+        callbacks = iter(["_szu_cb_1", "_szu_cb_2", "_szu_cb_3"])
+        provider = TeachingSRunProvider(
+            transport,
+            callback_factory=lambda: next(callbacks),
+            clock_ms=lambda: 1,
+        )
         probe = provider.probe_environment(self.context())
         result = provider.logout(self.context(), probe, "synthetic")
-        self.assertEqual(result.error_code, "SRUN_LOGOUT_DISABLED")
-        self.assertEqual(transport.requests, [])
+        self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
+        self.assertEqual(result.session_state, SessionState.OFFLINE)
+        self.assertEqual(
+            [req[0] for req in transport.requests],
+            ["/cgi-bin/rad_user_info", "/cgi-bin/srun_portal", "/cgi-bin/rad_user_info"],
+        )
+        self.assertEqual(transport.requests[1][1]["action"], "logout")
+        self.assertEqual(transport.requests[1][1]["username"], "synthetic")
 
 
 if __name__ == "__main__":

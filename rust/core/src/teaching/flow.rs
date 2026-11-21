@@ -44,6 +44,9 @@ enum Preparation {
     Challenge,
     Login { challenge: String },
     Confirmation { server_code: String },
+    LogoutPreflight,
+    Logout { logout_username: String },
+    LogoutConfirmation,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -53,6 +56,9 @@ enum Response {
     Challenge,
     Login,
     Confirmation { server_code: String },
+    LogoutPreflight,
+    Logout,
+    LogoutConfirmation,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +72,8 @@ pub(super) struct Input<'a> {
     client_ip: &'a str,
     acid: &'a str,
     username: &'a str,
+    #[serde(default)]
+    default_domain_suffix: Option<&'a str>,
     cancelled: bool,
     callback: Option<&'a str>,
     now: Option<&'a str>,
@@ -78,9 +86,6 @@ pub(super) struct Input<'a> {
 }
 
 pub(super) fn run(mut input: Input<'_>) -> Result<Value, String> {
-    if matches!(input.action, Action::Logout) {
-        return Ok(input.auth_failure("blocked", "SRUN_LOGOUT_DISABLED", "", false));
-    }
     if input.cancelled {
         return Ok(input.failure("cancelled", CANCELLED, "", false));
     }
@@ -92,6 +97,16 @@ pub(super) fn run(mut input: Input<'_>) -> Result<Value, String> {
 }
 
 impl Input<'_> {
+    fn wire_username(&self) -> String {
+        if self.username.contains('@') {
+            return self.username.to_owned();
+        }
+        match self.default_domain_suffix {
+            Some(suffix) if !suffix.is_empty() => format!("{}{}", self.username, suffix),
+            _ => self.username.to_owned(),
+        }
+    }
+
     fn start(&self) -> Result<Value, String> {
         if !self.verified || verify_portal(self.portal_url, &self.allowed_hosts).is_err() {
             return Ok(self.failure("blocked", PORTAL_IDENTITY, "", false));
@@ -103,7 +118,7 @@ impl Input<'_> {
         let preparation = match self.action {
             Action::Status => Preparation::Status,
             Action::Login => Preparation::Challenge,
-            Action::Logout => return Err(INTERNAL.into()),
+            Action::Logout => Preparation::LogoutPreflight,
         };
         Ok(prepare(preparation))
     }
@@ -117,12 +132,17 @@ impl Input<'_> {
         if !valid_callback(callback) {
             return Ok(self.failure("failed", MALFORMED, "", false));
         }
+        let wire_username = self.wire_username();
         let (path, mut query, response) = match preparation {
-            Preparation::Status => (STATUS_PATH, BTreeMap::new(), Response::Status),
+            Preparation::Status => (
+                STATUS_PATH,
+                BTreeMap::from([("ip", self.client_ip.to_owned())]),
+                Response::Status,
+            ),
             Preparation::Challenge => (
                 CHALLENGE_PATH,
                 BTreeMap::from([
-                    ("username", self.username.to_owned()),
+                    ("username", wire_username),
                     ("ip", self.client_ip.to_owned()),
                 ]),
                 Response::Challenge,
@@ -134,7 +154,7 @@ impl Input<'_> {
                 let n = "200";
                 let kind = "1";
                 let fields = crypto::derive(
-                    self.username,
+                    &wire_username,
                     credential,
                     self.client_ip,
                     self.acid,
@@ -146,7 +166,7 @@ impl Input<'_> {
                     LOGIN_PATH,
                     BTreeMap::from([
                         ("action", "login".to_owned()),
-                        ("username", self.username.to_owned()),
+                        ("username", wire_username),
                         ("password", fields.password),
                         ("info", fields.info),
                         ("chksum", fields.checksum),
@@ -162,8 +182,28 @@ impl Input<'_> {
             }
             Preparation::Confirmation { server_code } => (
                 STATUS_PATH,
-                BTreeMap::new(),
+                BTreeMap::from([("ip", self.client_ip.to_owned())]),
                 Response::Confirmation { server_code },
+            ),
+            Preparation::LogoutPreflight => (
+                STATUS_PATH,
+                BTreeMap::from([("ip", self.client_ip.to_owned())]),
+                Response::LogoutPreflight,
+            ),
+            Preparation::Logout { logout_username } => (
+                LOGIN_PATH,
+                BTreeMap::from([
+                    ("action", "logout".to_owned()),
+                    ("username", logout_username),
+                    ("ip", self.client_ip.to_owned()),
+                    ("ac_id", self.acid.to_owned()),
+                ]),
+                Response::Logout,
+            ),
+            Preparation::LogoutConfirmation => (
+                STATUS_PATH,
+                BTreeMap::from([("ip", self.client_ip.to_owned())]),
+                Response::LogoutConfirmation,
             ),
         };
         query.insert("callback", callback.to_owned());
@@ -221,10 +261,12 @@ impl Input<'_> {
             Response::Status => Ok(self.status(&payload, server_code)),
             Response::Challenge => {
                 let challenge = field(&payload, "challenge");
-                if server_code != "ok" || challenge.is_empty() {
+                let challenge_ok = field(&payload, "error") == "ok" || field(&payload, "res") == "ok";
+                if !challenge_ok || challenge.is_empty() {
                     return Ok(self.failure("failed", CHALLENGE_FAILED, server_code, false));
                 }
-                if ipv4(field(&payload, "client_ip")) != ipv4(self.client_ip) {
+                let challenge_ip = field(&payload, "client_ip");
+                if !challenge_ip.is_empty() && ipv4(challenge_ip) != ipv4(self.client_ip) {
                     return Ok(self.failure("blocked", CONFIG_CONFLICT, "", false));
                 }
                 Ok(prepare(Preparation::Login {
@@ -232,12 +274,17 @@ impl Input<'_> {
                 }))
             }
             Response::Login => {
-                if matches!(server_code, "ok" | ALREADY_ONLINE) {
+                let raw_error = first_value(&payload, &["error", "res"]);
+                if matches!(server_code, "ok" | ALREADY_ONLINE) || raw_error == "ok" {
                     return Ok(prepare(Preparation::Confirmation {
-                        server_code: server_code.to_owned(),
+                        server_code: if server_code.is_empty() {
+                            "ok".to_owned()
+                        } else {
+                            server_code.to_owned()
+                        },
                     }));
                 }
-                Ok(self.failure("failed", login_error(server_code), server_code, false))
+                Ok(self.failure("failed", login_error(raw_error), server_code, false))
             }
             Response::Confirmation { server_code: ack } => {
                 let status = self.status(&payload, server_code);
@@ -254,22 +301,85 @@ impl Input<'_> {
                     "server_code": ack,
                 }))
             }
+            Response::LogoutPreflight => {
+                let status = self.status(&payload, server_code);
+                if status["state"] == "offline" {
+                    return Ok(json!({
+                        "command": "finish",
+                        "outcome": "unchanged",
+                        "state": "offline",
+                        "error_code": "SESSION_OFFLINE",
+                        "client_ip": self.client_ip,
+                        "acid": self.acid,
+                    }));
+                }
+                if status["state"] == "online" && status["account_match"] == true {
+                    let logout_username = status["logout_username"]
+                        .as_str()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(self.username)
+                        .to_owned();
+                    return Ok(prepare(Preparation::Logout { logout_username }));
+                }
+                let code = if status["state"] == "online" && status["account_match"] == false {
+                    "SESSION_ACCOUNT_UNVERIFIED"
+                } else {
+                    status["error_code"].as_str().unwrap_or(UNKNOWN)
+                };
+                Ok(self.auth_failure("blocked", code, server_code, false))
+            }
+            Response::Logout => Ok(prepare(Preparation::LogoutConfirmation)),
+            Response::LogoutConfirmation => {
+                let status = self.status(&payload, server_code);
+                if status["state"] == "offline" {
+                    return Ok(json!({
+                        "command": "finish",
+                        "outcome": "succeeded",
+                        "state": "offline",
+                        "account_match": true,
+                        "client_ip": self.client_ip,
+                        "acid": self.acid,
+                        "error_code": "SESSION_OFFLINE",
+                    }));
+                }
+                let code = if status["state"] == "online" {
+                    "SESSION_ONLINE"
+                } else {
+                    status["error_code"].as_str().unwrap_or(UNKNOWN)
+                };
+                Ok(json!({
+                    "command": "finish",
+                    "outcome": "failed",
+                    "state": status["state"],
+                    "account_match": status["account_match"],
+                    "client_ip": status["client_ip"],
+                    "acid": self.acid,
+                    "error_code": code,
+                    "retryable": false,
+                }))
+            }
         }
     }
 
     fn status(&self, payload: &BTreeMap<String, Value>, server_code: &str) -> Value {
         let online_ip = field(payload, "online_ip");
         let account = first_value(payload, &["user_name", "username"]);
+        let domain = field(payload, "domain");
         if server_code == "ok" && ipv4(online_ip).is_some() {
-            let account_match = if account.is_empty() || self.username.is_empty() {
+            let wire_username = self.wire_username();
+            let account_match = if account.is_empty() || wire_username.is_empty() {
                 None
             } else {
-                Some(account == self.username && ipv4(online_ip) == ipv4(self.client_ip))
+                Some(
+                    ipv4(online_ip) == ipv4(self.client_ip)
+                        && online_account_matches(account, domain, &wire_username),
+                )
             };
             return json!({
                 "command": "finish",
                 "state": "online",
                 "account_match": account_match,
+                "logout_username": account,
                 "client_ip": online_ip,
                 "product": field(payload, "products_name"),
                 "server_code": server_code,
@@ -314,6 +424,45 @@ impl Input<'_> {
     }
 }
 
+fn online_account_matches(account: &str, domain: &str, expected_username: &str) -> bool {
+    if account.is_empty() {
+        return false;
+    }
+    if domain.is_empty() {
+        if account == expected_username {
+            return true;
+        }
+        let mut parts = expected_username.split('@');
+        if let (Some(bare), Some(dom), None) = (parts.next(), parts.next(), parts.next()) {
+            return !bare.is_empty() && !dom.is_empty() && account == bare;
+        }
+        return false;
+    }
+    let suffix = if domain.starts_with('@') {
+        domain.to_owned()
+    } else {
+        format!("@{domain}")
+    };
+    let suffix_body = &suffix[1..];
+    if suffix_body.is_empty()
+        || suffix_body.len() > 63
+        || !suffix_body
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !suffix_body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    if account.contains('@') {
+        account.ends_with(&suffix) && account == expected_username
+    } else {
+        format!("{account}{suffix}") == expected_username
+    }
+}
+
 fn prepare(request: Preparation) -> Value {
     let credential_required = matches!(&request, Preparation::Login { .. });
     json!({
@@ -349,8 +498,13 @@ fn response_code(payload: &BTreeMap<String, Value>) -> &str {
 }
 
 fn login_error(server_code: &str) -> &str {
-    match server_code {
-        "E2531" | "password_error" => "AUTH_BAD_PASSWORD",
+    let trimmed = server_code.trim();
+    let token = trimmed
+        .split(|ch: char| ch == ':' || ch.is_whitespace())
+        .next()
+        .unwrap_or(trimmed);
+    match token {
+        "E2531" | "E2553" | "password_error" => "AUTH_BAD_PASSWORD",
         "user_not_exists" => "AUTH_ACCOUNT_NOT_FOUND",
         "auth_error" => "AUTH_ACCOUNT_BLOCKED",
         "product_error" => "AUTH_PRODUCT_SUFFIX_INVALID",
@@ -462,5 +616,17 @@ mod tests {
             )),
         );
         assert_eq!(confirmed["outcome"], "unchanged");
+
+        // Verify E2553 prefixed error message and res=ok challenge with empty client_ip
+        let ch_empty_ip = next(
+            Some(&challenge),
+            offline_response(br#"_szu_cb_7f31({"res":"ok","challenge":"abc123","client_ip":""})"#),
+        );
+        assert_eq!(ch_empty_ip["credential_required"], true);
+        let e2553 = next(
+            Some(&login),
+            offline_response(br#"_szu_cb_221a({"error":"E2553: Password is error.","res":"E2553: Password is error."})"#),
+        );
+        assert_eq!(e2553["error_code"], "AUTH_BAD_PASSWORD");
     }
 }

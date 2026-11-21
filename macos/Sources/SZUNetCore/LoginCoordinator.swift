@@ -122,8 +122,13 @@ public final class LoginCoordinator {
                 username: configuration.user.username,
                 sourceIP: status.sourceIP
             )
-            if let stop = try credentialDecision(session, force: false) {
-                return stop
+            if session.state == .online {
+                return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
+            }
+            guard session.state == .offline, session.exactOnlineRecordPresent != true,
+                  session.accountMatch != .differs,
+                  session.errorCode != "SESSION_UNKNOWN" else {
+                return unchanged("会话状态无法确认", "为避免误发凭据，本轮未登录。", "session_unverified")
             }
             try Task.checkCancellation()
             guard let password = try currentPassword(configuration: configuration), !password.isEmpty else {
@@ -146,63 +151,9 @@ public final class LoginCoordinator {
         }
     }
 
-    /// Explicit manual replacement for the legacy standalone Dorm app.  This
-    /// method is never called by `checkAndLogin`; it can only bypass the
-    /// confirmed Dorm 3/3 device-limit gate after the caller's confirmation.
+    /// Older clients use this spelling for a manual Dorm login.
     public func forceLoginNow() async -> LoginActionResult {
-        guard let lease = try? operationLock.tryAcquire() else {
-            return operationInProgress("强制切换登录")
-        }
-        defer { lease.release() }
-
-        do {
-            let configuration = try currentConfiguration().validatedForLogin()
-            let status = networkProbe.probeGateway(configuration: configuration)
-            guard status.gatewayReachable else {
-                return unchanged(
-                    "非宿舍网络",
-                    "宿舍区网关不可达，本轮未读取或发送账号密码。",
-                    "gateway_unreachable"
-                )
-            }
-            let environment = networkProbe.classify(configuration: configuration, status: status)
-            guard environment.isDormNetwork,
-                  environment.autoLoginAvailable,
-                  !status.sourceIP.isEmpty else {
-                return unchanged(
-                    "未验证的宿舍网络",
-                    "仅允许在已验证的宿舍区网络执行强制切换，本轮未读取或发送账号密码。",
-                    "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED"
-                )
-            }
-            try Task.checkCancellation()
-            let client = clientFactory(configuration)
-            let session = await client.sessionStatus(
-                username: configuration.user.username,
-                sourceIP: status.sourceIP
-            )
-            if let stop = try credentialDecision(session, force: true) {
-                return stop
-            }
-            try Task.checkCancellation()
-            guard let password = try currentPassword(configuration: configuration), !password.isEmpty else {
-                return missingPassword(auto: false)
-            }
-            try Task.checkCancellation()
-            logger.info("用户确认强制切换 Dorm 会话。")
-            let result = await client.login(
-                username: configuration.user.username,
-                password: password,
-                knownSourceIP: status.sourceIP
-            )
-            if Task.isCancelled { return cancelled() }
-            return LoginActionMapper.login(result)
-        } catch is CancellationError {
-            return cancelled()
-        } catch {
-            logger.error("强制切换登录失败：\(error.localizedDescription)")
-            return configurationFailure(title: "强制切换失败", error: error)
-        }
+        await loginNow()
     }
 
     public func checkAndLogin() async -> LoginActionResult {
@@ -230,8 +181,13 @@ public final class LoginCoordinator {
                 username: configuration.user.username,
                 sourceIP: status.sourceIP
             )
-            if let stop = try credentialDecision(session, force: false) {
-                return stop
+            if session.state == .online {
+                return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
+            }
+            guard session.state == .offline, session.exactOnlineRecordPresent != true,
+                  session.accountMatch != .differs,
+                  session.errorCode != "SESSION_UNKNOWN" else {
+                return unchanged("会话状态无法确认", "为避免误发凭据，本轮未自动登录。", "session_unverified")
             }
             try Task.checkCancellation()
             guard !pauseStore.isPaused else { return paused() }
@@ -292,6 +248,7 @@ public final class LoginCoordinator {
             "gateway_unreachable": "网关不可达", "session_verified": "会话已确认",
             "login_not_confirmed": "登录未确认", "session_verification_unavailable": "会话验证不可用",
             "portal_interface_changed": "门户接口变化", "server_response_uncertain": "服务器响应不确定",
+            "service_unavailable": "宿舍网门户暂时不可用（HTTP 503）",
             "server_failed": "门户返回失败", "request_exception": "网络请求异常",
             "AUTH_DEVICE_LIMIT": "在线设备已达上限",
             "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "不允许强制切换设备",
@@ -346,27 +303,5 @@ public final class LoginCoordinator {
             detail: error.localizedDescription,
             reason: "configuration_error"
         )
-    }
-
-    private func credentialDecision(_ session: ProviderSessionResult, force: Bool) throws -> LoginActionResult? {
-        var facts: [String: Any] = ["state": session.state.rawValue]
-        facts["error_code"] = session.errorCode
-        facts["online_device_count"] = session.onlineDeviceCount
-        facts["online_device_limit"] = session.onlineDeviceLimit
-        if session.accountMatch != .unknown { facts["account_match"] = session.accountMatch == .matches }
-        let decision = try CampusRust.call("coordinator.legacy_session", [
-            "operation": force ? "force" : "login", "session": facts,
-        ])
-        if decision["action"] as? String == "credential" { return nil }
-        switch decision["error_code"] as? String {
-        case "SESSION_ONLINE":
-            return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
-        case "AUTH_DEVICE_LIMIT":
-            return unchanged("校园网在线设备已达上限", "账号已有 3 台设备在线。", "AUTH_DEVICE_LIMIT")
-        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED":
-            return unchanged("未执行强制切换", "当前会话不满足强制切换条件。", "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED")
-        default:
-            return unchanged("会话状态无法确认", "本轮未登录。", "session_unverified")
-        }
     }
 }

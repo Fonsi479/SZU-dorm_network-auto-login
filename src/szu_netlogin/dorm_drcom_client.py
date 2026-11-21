@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 import socket
 import time
@@ -76,6 +77,7 @@ class PortalStatusResult:
 class PortalOnlineListResult:
     readable: bool = False
     exact_record: dict[str, Any] | None = None
+    exact_record_present: bool | None = None
     # Raw records are retained only inside the client for logout compatibility;
     # callers receive the aggregate count below and never device identities.
     account_records: tuple[dict[str, Any], ...] = ()
@@ -114,25 +116,34 @@ class DormDrcomClient:
         self.session.trust_env = False
         self.logger = get_logger()
 
-    def build_login_params(self, username: str, password: str, source_ip: str = "") -> dict[str, str]:
+    def build_login_params(
+        self, username: str, password: str, source_ip: str = "", *, nonce: str = ""
+    ) -> dict[str, str]:
         return _dorm(
-            "login_params", callback=str(self.auth["callback"]),
-            login_method=str(self.auth["login_method"]), prefix=str(self.auth["account_prefix"]),
-            username=username, password=password, source_ip=source_ip,
+            "login_params",
+            callback=str(self.auth["callback"]),
+            login_method=str(self.auth["login_method"]),
+            prefix=str(self.auth["account_prefix"]),
+            username=username,
+            password=password,
+            source_ip=source_ip,
+            js_version=str(self.auth.get("logout_js_version") or self.auth.get("js_version") or "4.1.3"),
+            v=nonce,
         )
 
     def build_unbind_params(
         self, username: str, terminal: PortalTerminalParams | None = None,
-        server_mac: str = "",
+        server_mac: str = "", *, nonce: str = "",
     ) -> dict[str, str]:
         terminal = terminal or self.discover_logout_terminal_params(username)
         return _dorm(
             "unbind_params", callback=self.auth.get("unbind_callback") or self.auth.get("callback"),
             account=username, terminal=asdict(terminal), server_mac=server_mac,
+            v=nonce, lang="zh" if nonce else "",
         )
 
     def build_logout_params(
-        self, username: str, terminal: PortalTerminalParams | None = None,
+        self, username: str, terminal: PortalTerminalParams | None = None, *, nonce: str = "",
     ) -> dict[str, str]:
         terminal = terminal or self.discover_logout_terminal_params(username)
         return _dorm(
@@ -140,6 +151,7 @@ class DormDrcomClient:
             login_method=self.auth["login_method"], wire_account=self.auth.get("logout_user_account"),
             wire_password=self.auth.get("logout_user_password"), ac_logout=self.auth.get("logout_ac_logout"),
             register_mode=self.auth.get("logout_register_mode"), terminal=asdict(terminal),
+            v=nonce, lang="zh" if nonce else "",
         )
 
     def login(self, username: str, password: str) -> bool | None:
@@ -166,7 +178,10 @@ class DormDrcomClient:
         arguments: dict[str, Any] = {}
         try:
             response = self.session.get(
-                login_url, params=self.build_login_params(username, password, source_ip),
+                login_url,
+                params=self.build_login_params(
+                    username, password, source_ip, nonce=str(random.randint(500, 10499))
+                ),
                 timeout=timeout_seconds, allow_redirects=False,
                 headers=self._portal_headers(login_url),
             )
@@ -175,8 +190,36 @@ class DormDrcomClient:
             self.logger.error("宿舍区 Dr.COM 登录请求失败 type=%s", type(exc).__name__)
             arguments["transport_error"] = _login_request_exception_reason(exc)
         result = _dorm("login_step", **arguments)
+        if result.get("fetch_err_code"):
+            err_url = self._safe_portal_url(self._endpoint("err_code"), "err_code_url")
+            err_text = ""
+            if err_url:
+                try:
+                    err_params = _dorm(
+                        "err_code_params",
+                        callback="dr1005",
+                        ip=source_ip,
+                        mac="000000000000",
+                        js_version=str(self.auth.get("logout_js_version") or "4.1.3"),
+                        v=str(random.randint(500, 10499)),
+                    )
+                    err_response = self.session.get(
+                        err_url, params=err_params, timeout=min(timeout_seconds, 4),
+                        allow_redirects=False, headers=self._portal_headers(login_url),
+                    )
+                    if 200 <= err_response.status_code < 300:
+                        err_text = err_response.text
+                except requests.RequestException:
+                    err_text = ""
+            arguments["err_code_text"] = err_text
+            result = _dorm("login_step", **arguments)
         if result["verify"]:
-            arguments["verification"] = self.verify_login(username, source_ip)
+            if result.get("service_unavailable"):
+                arguments["verification"] = self.verify_login(
+                    username, source_ip, service_unavailable=True
+                )
+            else:
+                arguments["verification"] = self.verify_login(username, source_ip)
             result = _dorm("login_step", **arguments)
         return LoginResult(result["status"], result["reason"], arguments.get("http_status", 0), source_ip)
 
@@ -185,13 +228,29 @@ class DormDrcomClient:
         self.session.mount("http://", adapter)
         self.session.mount("https://", adapter)
 
-    def verify_login(self, username: str, source_ip: str) -> bool | None:
-        return self._verify(username, source_ip, logout=False)["confirmed"]
+    def verify_login(
+        self, username: str, source_ip: str, *, service_unavailable: bool = False,
+    ) -> bool | None:
+        return self._verify(
+            username, source_ip, logout=False, service_unavailable=service_unavailable
+        )["confirmed"]
 
-    def _verify(self, username: str, source_ip: str, *, logout: bool) -> dict[str, Any]:
+    def _verify(
+        self,
+        username: str,
+        source_ip: str,
+        *,
+        logout: bool,
+        service_unavailable: bool = False,
+    ) -> dict[str, Any]:
         observations: list[str] = []
         while True:
-            step = _dorm("verify_step", observations=observations, logout=logout)
+            step = _dorm(
+                "verify_step",
+                observations=observations,
+                logout=logout,
+                service_unavailable=service_unavailable,
+            )
             if step["delay_ms"] is None:
                 return step
             if step["delay_ms"]:
@@ -437,12 +496,6 @@ class DormDrcomClient:
     def _get_portal_api_url(self) -> str:
         url = self._endpoint("api")
         return self._safe_portal_url(url, "portal_api_url") if url else ""
-
-    def _get_status_url(self) -> str:
-        if not self._get_logout_page_url():
-            return ""
-        url = self._endpoint("status")
-        return self._safe_portal_url(url, "status_url") if url else ""
 
     def _get_status_url(self) -> str:
         if not self._get_logout_page_url():

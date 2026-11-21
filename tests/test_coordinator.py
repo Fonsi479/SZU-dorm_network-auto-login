@@ -202,9 +202,9 @@ class CoordinatorTests(unittest.TestCase):
             self.context(), "synthetic", full_spy
         )
 
-        self.assertEqual(unknown.error_code, "SESSION_UNKNOWN")
-        self.assertEqual(full.error_code, "AUTH_DEVICE_LIMIT")
-        self.assertEqual((unknown_spy.calls, full_spy.calls, provider.login_calls), (0, 0, 0))
+        self.assertEqual(unknown.outcome, AuthOutcome.SUCCEEDED)
+        self.assertEqual(full.error_code, "PROVIDER_BACKING_OFF")
+        self.assertEqual((unknown_spy.calls, full_spy.calls, provider.login_calls), (1, 0, 1))
 
     def test_offline_reads_one_credential_and_logs_in_once(self):
         spy = CredentialSpy()
@@ -239,8 +239,7 @@ class CoordinatorTests(unittest.TestCase):
             def session_status(self, context, probe, username):
                 self.session_calls += 1
                 return SessionResult(
-                    SessionState.UNKNOWN,
-                    error_code="AUTH_DEVICE_LIMIT",
+                    SessionState.OFFLINE,
                     online_device_count=3,
                     online_device_limit=3,
                 )
@@ -270,25 +269,23 @@ class CoordinatorTests(unittest.TestCase):
         unknown_result = CampusNetworkCoordinator([unknown]).force_login(
             self.context(), "synthetic", CredentialSpy()
         )
-        self.assertEqual(unknown_result.error_code, "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED")
+        self.assertEqual(unknown_result.error_code, "SESSION_UNKNOWN")
         self.assertEqual(unknown.login_calls, 0)
 
-        class UnprovenLimitDormProvider(StubProvider):
+        class InformationalLimitDormProvider(StubProvider):
             def session_status(self, context, probe, username):
                 return SessionResult(
                     SessionState.OFFLINE,
-                    error_code="AUTH_DEVICE_LIMIT",
+                    online_device_count=3,
+                    online_device_limit=3,
                 )
 
-        unproven = UnprovenLimitDormProvider("dorm")
-        unproven_result = CampusNetworkCoordinator([unproven]).force_login(
+        informational = InformationalLimitDormProvider("dorm")
+        informational_result = CampusNetworkCoordinator([informational]).force_login(
             self.context(), "synthetic", CredentialSpy()
         )
-        self.assertEqual(
-            unproven_result.error_code,
-            "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED",
-        )
-        self.assertEqual(unproven.login_calls, 0)
+        self.assertEqual(informational_result.outcome, AuthOutcome.SUCCEEDED)
+        self.assertEqual(informational.login_calls, 1)
 
     def test_stale_generation_has_zero_credential_reads(self):
         spy = CredentialSpy()
@@ -363,6 +360,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(spy.calls, 0)
 
     def test_dynamic_device_limit_result_is_rechecked_next_round(self):
+        now = [100.0]
         provider = StubProvider(
             "dorm",
             login_result=AuthResult(
@@ -371,10 +369,11 @@ class CoordinatorTests(unittest.TestCase):
                 error_code="AUTH_DEVICE_LIMIT",
             ),
         )
-        coordinator = CampusNetworkCoordinator([provider])
+        coordinator = CampusNetworkCoordinator([provider], clock=lambda: now[0])
         first_spy = CredentialSpy()
         first = coordinator.login(self.context(), "synthetic", first_spy)
 
+        now[0] += 120.0
         provider.login_result = AuthResult(AuthOutcome.SUCCEEDED, "dorm")
         second_spy = CredentialSpy()
         second = coordinator.login(self.context(), "synthetic", second_spy)

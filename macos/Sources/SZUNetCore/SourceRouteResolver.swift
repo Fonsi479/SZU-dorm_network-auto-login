@@ -18,25 +18,59 @@ public protocol SourceRouteResolving: AnyObject {
 }
 
 public final class SourceRouteResolver: SourceRouteResolving {
+    private let teachingPortalAddressResolver = TeachingPortalAddressResolver()
+
     public init() {}
 
     public func resolve(host: String, port: UInt16, timeout: TimeInterval) -> SourceRoute {
         do {
-            let descriptor = try Self.connect(host: host, port: port, timeout: timeout)
+            let portalEndpoint = try teachingPortalAddressResolver.resolveIfApplicable(
+                host: host,
+                timeout: timeout
+            )
+            let descriptor = try Self.connect(
+                host: host,
+                port: port,
+                timeout: timeout,
+                destinationIPv4: portalEndpoint?.ipv4Address
+            )
             defer { Darwin.close(descriptor) }
-            return SourceRoute(reachable: true, sourceIP: try Self.sourceAddress(descriptor))
+            let sourceIP = try Self.sourceAddress(descriptor)
+            guard portalEndpoint == nil || portalEndpoint?.wifiSourceIPv4 == sourceIP else {
+                throw SZUNetError.network("教学区门户未通过当前 Wi-Fi 接口连接。")
+            }
+            return SourceRoute(reachable: true, sourceIP: sourceIP)
         } catch {
             return SourceRoute(reachable: false, reason: Self.shortDescription(error))
         }
     }
 
     public func sourceAddress(host: String, port: UInt16, timeout: TimeInterval) throws -> String {
-        let descriptor = try Self.connect(host: host, port: port, timeout: timeout)
+        let portalEndpoint = try teachingPortalAddressResolver.resolveIfApplicable(
+            host: host,
+            timeout: timeout
+        )
+        let descriptor = try Self.connect(
+            host: host,
+            port: port,
+            timeout: timeout,
+            destinationIPv4: portalEndpoint?.ipv4Address
+        )
         defer { Darwin.close(descriptor) }
-        return try Self.sourceAddress(descriptor)
+        let sourceIP = try Self.sourceAddress(descriptor)
+        guard portalEndpoint == nil || portalEndpoint?.wifiSourceIPv4 == sourceIP else {
+            throw SZUNetError.network("教学区门户未通过当前 Wi-Fi 接口连接。")
+        }
+        return sourceIP
     }
 
-    private static func connect(host: String, port: UInt16, timeout: TimeInterval) throws -> Int32 {
+    private static func connect(
+        host: String,
+        port: UInt16,
+        timeout: TimeInterval,
+        destinationIPv4: String? = nil
+    ) throws -> Int32 {
+        let lookupHost = destinationIPv4 ?? host
         var hints = addrinfo(
             ai_flags: AI_ADDRCONFIG,
             ai_family: AF_INET,
@@ -48,7 +82,7 @@ public final class SourceRouteResolver: SourceRouteResolving {
             ai_next: nil
         )
         var result: UnsafeMutablePointer<addrinfo>?
-        let status = getaddrinfo(host, String(port), &hints, &result)
+        let status = getaddrinfo(lookupHost, String(port), &hints, &result)
         guard status == 0, let first = result else {
             throw SZUNetError.network("DNS 解析失败：\(String(cString: gai_strerror(status)))")
         }

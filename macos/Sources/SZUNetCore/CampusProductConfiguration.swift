@@ -18,6 +18,7 @@ public struct CampusProductConfiguration: Codable, Equatable, Sendable {
     public var automaticEnabled: Bool
     public var dorm: CampusProviderSettings
     public var teaching: CampusProviderSettings
+    public var teachingUsesDormCredentials: Bool
     public var teachingPortalURL: String
 
     public init(
@@ -25,13 +26,37 @@ public struct CampusProductConfiguration: Codable, Equatable, Sendable {
         automaticEnabled: Bool = true,
         dorm: CampusProviderSettings = .init(enabled: true, credentialReference: "dorm-default"),
         teaching: CampusProviderSettings = .init(enabled: false, credentialReference: "teaching-default"),
+        teachingUsesDormCredentials: Bool = false,
         teachingPortalURL: String = "https://net.szu.edu.cn/srun_portal_pc"
     ) {
         self.schemaVersion = schemaVersion
         self.automaticEnabled = automaticEnabled
         self.dorm = dorm
         self.teaching = teaching
+        self.teachingUsesDormCredentials = teachingUsesDormCredentials
         self.teachingPortalURL = teachingPortalURL
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case automaticEnabled
+        case dorm
+        case teaching
+        case teachingUsesDormCredentials
+        case teachingPortalURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        automaticEnabled = try container.decode(Bool.self, forKey: .automaticEnabled)
+        dorm = try container.decode(CampusProviderSettings.self, forKey: .dorm)
+        teaching = try container.decode(CampusProviderSettings.self, forKey: .teaching)
+        teachingUsesDormCredentials = try container.decodeIfPresent(
+            Bool.self,
+            forKey: .teachingUsesDormCredentials
+        ) ?? false
+        teachingPortalURL = try container.decode(String.self, forKey: .teachingPortalURL)
     }
 
     public static let `default` = CampusProductConfiguration()
@@ -61,6 +86,14 @@ public struct CampusProductConfiguration: Codable, Equatable, Sendable {
 
     public func settings(for providerID: CampusProviderID) -> CampusProviderSettings {
         providerID == .dorm ? dorm : teaching
+    }
+
+    public func credentialProvider(for providerID: CampusProviderID) -> CampusProviderID {
+        providerID == .teaching && teachingUsesDormCredentials ? .dorm : providerID
+    }
+
+    public func accountLabel(for providerID: CampusProviderID) -> String {
+        settings(for: credentialProvider(for: providerID)).accountLabel
     }
 }
 
@@ -128,7 +161,10 @@ public final class CampusProviderSettingsStore: @unchecked Sendable {
         try SecurePersistence.write(data, to: fileURL)
     }
 
-    private static func validate(_ configuration: CampusProductConfiguration) throws {
+    public static func validate(_ configuration: CampusProductConfiguration) throws {
+        guard configuration.schemaVersion == CampusProductConfiguration.currentSchemaVersion else {
+            throw SZUNetError.configuration("校园网 Provider 配置必须使用 schema v2。")
+        }
         for (name, provider) in [("Dorm", configuration.dorm), ("Teaching", configuration.teaching)] {
             guard provider.accountLabel.count <= 128 else {
                 throw SZUNetError.configuration("\(name) 账号标签过长。")
@@ -176,9 +212,15 @@ public actor CampusKeychainCredentialBroker: CampusCredentialBroker {
 
     public func openCredential(for providerID: CampusProviderID, username: String) async throws -> CredentialHandle? {
         let configuration = try settingsStore.load()
-        let provider = configuration.settings(for: providerID)
-        guard provider.enabled, !provider.credentialReference.isEmpty else { return nil }
-        let service = Self.serviceName(for: providerID)
+        // Settings can change while a portal check is in flight. Do not pair
+        // the previous account with credentials from a newly selected source.
+        guard configuration.settings(for: providerID).enabled,
+              !username.isEmpty,
+              configuration.accountLabel(for: providerID) == username else { return nil }
+        let credentialProvider = configuration.credentialProvider(for: providerID)
+        let provider = configuration.settings(for: credentialProvider)
+        guard !provider.credentialReference.isEmpty else { return nil }
+        let service = Self.serviceName(for: credentialProvider)
         let password: String?
         switch accessMode {
         case .local:
@@ -197,7 +239,7 @@ public actor CampusKeychainCredentialBroker: CampusCredentialBroker {
                 var migrated: String?
                 for location in legacyLocations
                 where migrated == nil
-                    && (location.provider == nil || location.provider == providerID) {
+                    && (location.provider == nil || location.provider == credentialProvider) {
                     migrated = try groupedStore.password(
                         service: location.service ?? service,
                         account: provider.credentialReference,

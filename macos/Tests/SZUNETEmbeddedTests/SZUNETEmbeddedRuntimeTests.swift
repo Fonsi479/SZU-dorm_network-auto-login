@@ -6,6 +6,87 @@ import SZUNetCore
 
 @Suite("SZUNET embedded runtime")
 struct SZUNETEmbeddedRuntimeTests {
+    @Test("automatic authentication power policy allows AC and awake battery, suppresses asleep battery")
+    func automaticAuthenticationPowerPolicy() {
+        #expect(SZUNETAutomaticAuthenticationGate.isEligible(
+            powerSource: .external,
+            displaysAsleep: true
+        ))
+        #expect(SZUNETAutomaticAuthenticationGate.isEligible(
+            powerSource: .battery,
+            displaysAsleep: false
+        ))
+        #expect(!SZUNETAutomaticAuthenticationGate.isEligible(
+            powerSource: .battery,
+            displaysAsleep: true
+        ))
+        #expect(SZUNETAutomaticAuthenticationGate.isEligible(
+            powerSource: .unknown,
+            displaysAsleep: true
+        ))
+        #expect(SZUNETAutomaticAuthenticationGate.isEligible(
+            powerSource: .battery,
+            displaysAsleep: nil
+        ))
+    }
+
+    @Test("battery asleep automatic recovery is suppressed")
+    func batteryAsleepSuppressesAutomaticRecovery() async throws {
+        let controller = FakeController()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            automaticAuthenticationEligibility: {
+                SZUNETAutomaticAuthenticationGate.isEligible(
+                    powerSource: .battery,
+                    displaysAsleep: true
+                )
+            }
+        )
+        try await runtime.start(enabled: true)
+        await runtime.networkDidChange()
+        #expect(await controller.automaticRecoveryCount == 0)
+        try await runtime.shutdown()
+    }
+
+    @Test("battery awake automatic recovery remains available")
+    func batteryAwakeAllowsAutomaticRecovery() async throws {
+        let controller = FakeController()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            automaticAuthenticationEligibility: {
+                SZUNETAutomaticAuthenticationGate.isEligible(
+                    powerSource: .battery,
+                    displaysAsleep: false
+                )
+            }
+        )
+        try await runtime.start(enabled: true)
+        await runtime.networkDidChange()
+        #expect(await controller.automaticRecoveryCount == 1)
+        try await runtime.shutdown()
+    }
+
+    @Test("AC automatic recovery remains available with displays asleep")
+    func acAllowsAutomaticRecoveryWithDisplayAsleep() async throws {
+        let controller = FakeController()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            automaticAuthenticationEligibility: {
+                SZUNETAutomaticAuthenticationGate.isEligible(
+                    powerSource: .external,
+                    displaysAsleep: true
+                )
+            }
+        )
+        try await runtime.start(enabled: true)
+        await runtime.networkDidChange()
+        #expect(await controller.automaticRecoveryCount == 1)
+        try await runtime.shutdown()
+    }
+
     @Test("an already-online login result is shown as connected instead of an error")
     @MainActor
     func alreadyOnlineIsPositivePresentation() {
@@ -90,6 +171,165 @@ struct SZUNETEmbeddedRuntimeTests {
         #expect(await store.verifyCount == 1)
         #expect(try await runtime.ownershipSnapshot().isCurrentHostOwner)
         try await runtime.shutdown()
+    }
+
+    @Test("periodic fallback recovers without a network-path event")
+    func periodicFallbackRecoversWithoutNetworkChange() async throws {
+        let controller = FakeController()
+        let store = FakeStateStore()
+        let sleeper = ControlledEmbeddedSleeper()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: store,
+            sleep: { duration in try await sleeper.sleep(duration) }
+        )
+
+        try await runtime.start(enabled: true)
+        await sleeper.waitUntilFirstSleepStarted()
+        await sleeper.releaseFirstSleep()
+        await controller.waitUntilAutomaticRecovery()
+
+        #expect(await sleeper.firstDuration == .seconds(60))
+        #expect(await controller.networkChangeCount == 0)
+        #expect(await controller.automaticRecoveryCount == 1)
+        #expect(await store.verifyCount == 1)
+        try await runtime.shutdown()
+    }
+
+    @Test("a failed start remains retryable instead of wedging the runtime enabled")
+    func failedStartCanRetry() async throws {
+        let controller = FakeController()
+        let store = FakeStateStore(ownershipFailuresRemaining: 1)
+        let runtime = makeRuntime(controller: controller, store: store)
+
+        await #expect(throws: FakeStateStoreError.ownershipUnavailable) {
+            try await runtime.start(enabled: true)
+        }
+        await runtime.networkDidChange()
+        #expect(await controller.networkChangeCount == 0)
+        #expect(await controller.automaticRecoveryCount == 0)
+
+        try await runtime.start(enabled: true)
+        await runtime.networkDidChange()
+        #expect(await controller.networkChangeCount == 1)
+        #expect(await controller.automaticRecoveryCount == 1)
+        try await runtime.shutdown()
+    }
+
+    @Test("an overlapping wake is coalesced into one recovery retry")
+    func overlappingWakeRetriesRecovery() async throws {
+        let controller = FakeController(blockFirstAutomaticRecovery: true)
+        let runtime = makeRuntime(controller: controller, store: FakeStateStore())
+        try await runtime.start(enabled: true)
+
+        let first = Task { await runtime.networkDidChange() }
+        await controller.waitUntilAutomaticRecovery()
+        let overlap = Task { await runtime.wake() }
+        _ = await overlap.value
+        await controller.releaseBlockedAutomaticRecovery()
+        await first.value
+
+        #expect(await controller.automaticRecoveryCount == 2)
+        try await runtime.shutdown()
+    }
+
+    @Test("a burst of path changes uses the first wake deadline and the latest network")
+    func networkAndWakeEventsCoalesceDuringStabilization() async throws {
+        let (changes, signal) = AsyncStream<Void>.makeStream()
+        let controller = FakeController(onNetworkChange: { signal.yield(()) })
+        let sleeper = BlockingStabilizationSleeper()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            sleep: { duration in try await sleeper.sleep(duration) },
+            automaticRecoveryStabilizationDelay: .seconds(10)
+        )
+        try await runtime.start(enabled: true)
+
+        let wake = Task { _ = await runtime.wake() }
+        await sleeper.waitUntilStabilizationWaiters(1)
+        var notifications = changes.makeAsyncIterator()
+        var changesInFlight: [Task<Void, Never>] = []
+        for _ in 0..<4 {
+            changesInFlight.append(Task { await runtime.networkDidChange() })
+            _ = await notifications.next()
+        }
+        #expect(await controller.automaticRecoveryCount == 0)
+        await sleeper.releaseAll()
+        await wake.value
+        for change in changesInFlight { await change.value }
+
+        #expect(await sleeper.stabilizationWaiterCount == 1)
+        #expect(await controller.networkChangeCount == 4)
+        #expect(await controller.automaticRecoveryCount == 1)
+        try await runtime.shutdown()
+    }
+
+    @Test("host automatic recovery waits for a pending network stabilization")
+    func hostRecoveryCannotBypassStabilization() async throws {
+        let controller = FakeController()
+        let sleeper = BlockingStabilizationSleeper()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            sleep: { duration in try await sleeper.sleep(duration) },
+            automaticRecoveryStabilizationDelay: .seconds(10)
+        )
+        try await runtime.start(enabled: true)
+
+        let network = Task { await runtime.networkDidChange() }
+        await sleeper.waitUntilStabilizationWaiters(1)
+        let host = Task { await runtime.recoverAutomatically() }
+        for _ in 0 ..< 10 { await Task.yield() }
+        #expect(await controller.automaticRecoveryCount == 0)
+
+        await sleeper.releaseAll()
+        await network.value
+        _ = await host.value
+        #expect(await controller.automaticRecoveryCount >= 1)
+        try await runtime.shutdown()
+    }
+
+    @Test("disabling during stabilization prevents a later automatic login")
+    func disablingDuringStabilizationCancelsRecovery() async throws {
+        let controller = FakeController()
+        let sleeper = BlockingStabilizationSleeper()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            sleep: { duration in try await sleeper.sleep(duration) },
+            automaticRecoveryStabilizationDelay: .seconds(10)
+        )
+        try await runtime.start(enabled: true)
+
+        let network = Task { await runtime.networkDidChange() }
+        await sleeper.waitUntilStabilizationWaiters(1)
+        try await runtime.start(enabled: false)
+        await sleeper.releaseAll()
+        await network.value
+
+        #expect(await controller.automaticRecoveryCount == 0)
+    }
+
+    @Test("shutdown during stabilization prevents a later automatic login")
+    func shutdownDuringStabilizationCancelsRecovery() async throws {
+        let controller = FakeController()
+        let sleeper = BlockingStabilizationSleeper()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            sleep: { duration in try await sleeper.sleep(duration) },
+            automaticRecoveryStabilizationDelay: .seconds(10)
+        )
+        try await runtime.start(enabled: true)
+
+        let network = Task { await runtime.networkDidChange() }
+        await sleeper.waitUntilStabilizationWaiters(1)
+        try await runtime.shutdown()
+        await sleeper.releaseAll()
+        await network.value
+
+        #expect(await controller.automaticRecoveryCount == 0)
     }
 
     @Test("automatic recovery writes only redacted trigger and aggregate evidence")
@@ -300,18 +540,95 @@ struct SZUNETEmbeddedRuntimeTests {
         #expect(await store.owner == nil)
     }
 
-    @Test("device-limit confirmation is opt-in and dispatches force once")
+    @Test("Teaching reuse saves only a reference choice and preserves independent settings")
     @MainActor
-    func managementDeviceLimitConfirmation() async throws {
+    func teachingReuseDoesNotCopyPassword() async throws {
+        var configuration = CampusProductConfiguration.default
+        configuration.dorm.accountLabel = "fixture-dorm"
+        configuration.teaching.accountLabel = "fixture-independent"
+        let store = FakeStateStore(providers: configuration)
+        let controller = FakeController()
+        let runtime = makeRuntime(controller: controller, store: store)
+        try await runtime.start(enabled: true)
+        let model = SZUNETManagementModel(runtime: runtime)
+        await model.load()
+        model.selectedProvider = .teaching
+        #expect(model.teachingSetupRequired)
+        #expect(model.technicalCode == "PROVIDER_DISABLED")
+
+        model.teachingEnabled = true
+        model.teachingUsesDormCredentials = true
+        model.teachingPassword = "unused-field-before-toggle"
+        #expect(model.teachingSetupRequired) // Unsaved edits are not active.
+        await model.saveProviders()
+        let saved = try #require(await controller.lastConfiguration)
+        #expect(saved.teaching.enabled)
+        #expect(saved.teachingUsesDormCredentials)
+        #expect(saved.accountLabel(for: .teaching) == "fixture-dorm")
+        #expect(saved.teaching.accountLabel == "fixture-independent")
+        #expect(saved.teaching.credentialReference == configuration.teaching.credentialReference)
+        #expect(await store.savedPasswordProviders.isEmpty)
+        #expect(model.teachingPassword.isEmpty)
+        #expect(!model.teachingSetupRequired)
+        #expect(!(await controller.events).contains { $0.hasPrefix("login:") })
+
+        model.teachingUsesDormCredentials = false
+        model.teachingPassword = "fixture-independent-password"
+        await model.saveProviders()
+        let independent = try #require(await controller.lastConfiguration)
+        #expect(independent.accountLabel(for: .teaching) == "fixture-independent")
+        #expect(await store.savedPasswordProviders == [.teaching])
+        try await runtime.shutdown()
+    }
+
+    @Test("Teaching reuse with an empty Dorm account is not saved")
+    @MainActor
+    func teachingReuseNeedsDormAccount() async throws {
+        let controller = FakeController()
+        let store = FakeStateStore()
+        let runtime = makeRuntime(controller: controller, store: store)
+        let model = SZUNETManagementModel(runtime: runtime)
+        model.teachingEnabled = true
+        model.teachingUsesDormCredentials = true
+        model.dormAccount = "  "
+        await model.saveProviders()
+        #expect(await controller.lastConfiguration == nil)
+        #expect(await store.savedPasswordProviders.isEmpty)
+        #expect(model.message == "请先填写宿舍区账号。")
+    }
+
+    @Test("Teaching password writes are rejected while credentials are reused")
+    func reusedTeachingPasswordCannotOverwriteDorm() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("szunet-reused-credential-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppPaths(applicationSupportDirectory: root, logDirectory: root.appendingPathComponent("logs"))
+        let settings = CampusProviderSettingsStore(fileURL: paths.campusProviderConfigurationFile)
+        var configuration = CampusProductConfiguration.default
+        configuration.teachingUsesDormCredentials = true
+        try settings.save(configuration)
+        let credentials = EmbeddedCredentialWriteSpy()
+        let store = SZUNETCoreStateStore(paths: paths, credentialStore: credentials)
+
+        await #expect(throws: SZUNETEmbeddedError.invalidProviderConfiguration) {
+            try await store.savePassword("synthetic-only", provider: .teaching)
+        }
+        #expect(credentials.writtenServices.isEmpty)
+        try await store.savePassword("synthetic-only", provider: .dorm)
+        #expect(credentials.writtenServices == [CampusKeychainCredentialBroker.serviceName(for: .dorm)])
+    }
+
+    @Test("a full portal report is displayed without dispatching a replacement command")
+    @MainActor
+    func managementShowsDeviceCountOnly() async throws {
         let controller = FakeController()
         await controller.setManualLoginResult(
             ProviderAuthResult(
-                outcome: .blocked,
+                outcome: .succeeded,
                 providerID: .dorm,
-                sessionState: .offline,
+                sessionState: .online,
                 onlineDeviceCount: 3,
-                onlineDeviceLimit: 3,
-                errorCode: "AUTH_DEVICE_LIMIT"
+                onlineDeviceLimit: 3
             )
         )
         let store = FakeStateStore()
@@ -321,42 +638,21 @@ struct SZUNETEmbeddedRuntimeTests {
 
         model.run(.login, provider: .dorm)
         await waitUntilIdle(model)
-        #expect(model.forceLoginProvider == .dorm)
+        #expect(model.onlineDeviceText == "3/3")
+        #expect(model.result?.sessionState == .online)
+        #expect(await controller.events.filter { $0 == "login:dorm:manual" }.count == 1)
         #expect(await controller.forceLoginCount == 0)
-
-        model.cancelForceLogin()
-        #expect(model.forceLoginProvider == nil)
-        #expect(await controller.forceLoginCount == 0)
-
-        await controller.setManualLoginResult(
-            ProviderAuthResult(
-                outcome: .blocked,
-                providerID: .dorm,
-                sessionState: .offline,
-                onlineDeviceCount: 3,
-                onlineDeviceLimit: 3,
-                errorCode: "AUTH_DEVICE_LIMIT"
-            )
-        )
-        model.run(.login, provider: .dorm)
-        await waitUntilIdle(model)
-        model.confirmForceLogin()
-        await waitUntilIdle(model)
-        #expect(await controller.forceLoginCount == 1)
-        model.confirmForceLogin()
-        #expect(await controller.forceLoginCount == 1)
         try await runtime.shutdown()
     }
 
-    @Test("offline visual fixture shows 3/3 and the force-switch confirmation")
+    @Test("offline visual fixture shows 3/3 as a status reading")
     @MainActor
-    func visualReferenceShowsDeviceLimitConfirmation() {
+    func visualReferenceShowsPortalOccupancy() {
         let model = SZUNETManagementModel.visualReference()
         #expect(model.result?.sessionState == .offline)
         #expect(model.result?.onlineDeviceCount == 3)
         #expect(model.result?.onlineDeviceLimit == 3)
         #expect(model.onlineDeviceText == "3/3")
-        #expect(model.forceLoginProvider == .dorm)
     }
 }
 
@@ -377,7 +673,12 @@ private func makeRuntime(
     logger: AppLogger = AppLogger(
         fileURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("szunet-embedded-test-\(UUID().uuidString).log")
-    )
+    ),
+    sleep: @escaping @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    },
+    automaticAuthenticationEligibility: @escaping @Sendable () -> Bool = { true },
+    automaticRecoveryStabilizationDelay: Duration = .zero
 ) -> SZUNETEmbeddedRuntime {
     SZUNETEmbeddedRuntime(
         configuration: SZUNETEmbeddedConfiguration(
@@ -391,6 +692,9 @@ private func makeRuntime(
         stateStore: store,
         capabilityChecker: checker,
         logger: logger,
+        sleep: sleep,
+        automaticAuthenticationEligibility: automaticAuthenticationEligibility,
+        automaticRecoveryStabilizationDelay: automaticRecoveryStabilizationDelay,
         requestID: { "request-id" }
     )
 }
@@ -441,8 +745,12 @@ private actor FakeController: SZUNETEmbeddedControlling {
     var automaticRecoveryCount = 0
     var forceLoginCount = 0
     var events: [String] = []
+    var lastConfiguration: CampusProductConfiguration?
     var manualLoginResult: ProviderAuthResult?
     var automaticRecoveryResult: ProviderAuthResult?
+    var automaticRecoveryWaiters: [CheckedContinuation<Void, Never>] = []
+    var blocksFirstAutomaticRecovery: Bool
+    var blockedAutomaticRecoveryContinuation: CheckedContinuation<Void, Never>?
     var snapshot = CampusProductSnapshot(
         generation: 0,
         category: .dorm,
@@ -450,6 +758,13 @@ private actor FakeController: SZUNETEmbeddedControlling {
         dorm: .init(enabled: true, accountLabel: "u***r", lifecycle: "offline"),
         teaching: .init(enabled: false, accountLabel: "", lifecycle: "idle")
     )
+
+    private let onNetworkChange: @Sendable () -> Void
+
+    init(blockFirstAutomaticRecovery: Bool = false, onNetworkChange: @escaping @Sendable () -> Void = {}) {
+        self.onNetworkChange = onNetworkChange
+        blocksFirstAutomaticRecovery = blockFirstAutomaticRecovery
+    }
 
     func currentSnapshot() -> CampusProductSnapshot { snapshot }
     func setManualLoginResult(_ result: ProviderAuthResult?) { manualLoginResult = result }
@@ -469,10 +784,26 @@ private actor FakeController: SZUNETEmbeddedControlling {
         }
         return ProviderAuthResult(outcome: .succeeded, providerID: requestedProvider ?? .dorm, sessionState: .online)
     }
-    func recoverAutomatically() -> ProviderAuthResult {
+    func recoverAutomatically() async -> ProviderAuthResult {
         automaticRecoveryCount += 1
+        let waiters = automaticRecoveryWaiters
+        automaticRecoveryWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        if blocksFirstAutomaticRecovery, automaticRecoveryCount == 1 {
+            await withCheckedContinuation { blockedAutomaticRecoveryContinuation = $0 }
+        }
         if let automaticRecoveryResult { return automaticRecoveryResult }
         return login(requestedProvider: nil, automatic: true)
+    }
+    func waitUntilAutomaticRecovery() async {
+        guard automaticRecoveryCount == 0 else { return }
+        await withCheckedContinuation { automaticRecoveryWaiters.append($0) }
+    }
+    func releaseBlockedAutomaticRecovery() {
+        blockedAutomaticRecoveryContinuation?.resume()
+        blockedAutomaticRecoveryContinuation = nil
     }
     func forceLogin(requestedProvider: CampusProviderID?) -> ProviderAuthResult {
         operationCount += 1
@@ -487,8 +818,25 @@ private actor FakeController: SZUNETEmbeddedControlling {
     }
     func pause() { operationCount += 1; events.append("pause") }
     func resume() { operationCount += 1; events.append("resume") }
-    func networkChanged() { networkChangeCount += 1 }
-    func updateConfiguration(_ configuration: CampusProductConfiguration) { operationCount += 1 }
+    func networkChanged() {
+        networkChangeCount += 1
+        onNetworkChange()
+    }
+    func updateConfiguration(_ configuration: CampusProductConfiguration) {
+        operationCount += 1
+        lastConfiguration = configuration
+    }
+}
+
+private final class EmbeddedCredentialWriteSpy: CredentialStoring {
+    var writtenServices: [String] = []
+    func password(service: String, account: String) -> String? { nil }
+    func setPassword(_ password: String, service: String, account: String) {
+        writtenServices.append(service)
+    }
+    func deletePassword(service: String, account: String) {
+        Issue.record("credential reuse must not delete existing credentials")
+    }
 }
 
 private actor FakeStateStore: SZUNETEmbeddedStateStoring {
@@ -499,8 +847,17 @@ private actor FakeStateStore: SZUNETEmbeddedStateStoring {
     var automation = CampusAutomationConfiguration()
     var providers = CampusProductConfiguration.default
     var savedPasswordProviders: [CampusProviderID] = []
+    var ownershipFailuresRemaining: Int
 
-    init(owner: CampusAutomationOwner? = nil) { self.owner = owner }
+    init(
+        owner: CampusAutomationOwner? = nil,
+        ownershipFailuresRemaining: Int = 0,
+        providers: CampusProductConfiguration = .default
+    ) {
+        self.owner = owner
+        self.ownershipFailuresRemaining = ownershipFailuresRemaining
+        self.providers = providers
+    }
 
     func loadProviderConfiguration() -> CampusProductConfiguration { operationCount += 1; return providers }
     func savePassword(_ password: String, provider: CampusProviderID) {
@@ -510,8 +867,13 @@ private actor FakeStateStore: SZUNETEmbeddedStateStoring {
     func automationConfiguration() -> CampusAutomationConfiguration {
         operationCount += 1; automation.owner = owner; return automation
     }
-    func ownership(for hostID: String) -> CampusAutomationOwnershipSnapshot {
-        operationCount += 1; return snapshot(hostID)
+    func ownership(for hostID: String) throws -> CampusAutomationOwnershipSnapshot {
+        operationCount += 1
+        if ownershipFailuresRemaining > 0 {
+            ownershipFailuresRemaining -= 1
+            throw FakeStateStoreError.ownershipUnavailable
+        }
+        return snapshot(hostID)
     }
     func claimOwnership(for host: CampusAutomationHost) -> CampusAutomationOwnershipSnapshot {
         operationCount += 1
@@ -560,6 +922,84 @@ private actor FakeStateStore: SZUNETEmbeddedStateStoring {
             canTransfer: owner == nil || owner?.host.hostID == hostID || owner?.host.supportsOwnershipProtocol == true,
             isCurrentHostOwner: owner?.host.hostID == hostID
         )
+    }
+}
+
+private enum FakeStateStoreError: Error {
+    case ownershipUnavailable
+}
+
+private actor BlockingStabilizationSleeper {
+    private(set) var stabilizationWaiterCount = 0
+    private var released = false
+    private var stabilizationWaiters: [CheckedContinuation<Void, Never>] = []
+    private var countWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ duration: Duration) async throws {
+        guard duration == .seconds(10) else {
+            throw SleepError.stopFallback
+        }
+        stabilizationWaiterCount += 1
+        let waiters = countWaiters.filter { $0.0 <= stabilizationWaiterCount }
+        countWaiters.removeAll { $0.0 <= stabilizationWaiterCount }
+        for (_, waiter) in waiters {
+            waiter.resume()
+        }
+        if !released { await withCheckedContinuation { stabilizationWaiters.append($0) } }
+        try Task.checkCancellation()
+    }
+
+    func waitUntilStabilizationWaiters(_ count: Int) async {
+        guard stabilizationWaiterCount < count else { return }
+        await withCheckedContinuation { continuation in
+            countWaiters.append((count, continuation))
+        }
+    }
+
+    func releaseAll() {
+        released = true
+        let waiters = stabilizationWaiters
+        stabilizationWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private enum SleepError: Error {
+        case stopFallback
+    }
+}
+
+private actor ControlledEmbeddedSleeper {
+    private var firstSleepStarted = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var firstSleepContinuation: CheckedContinuation<Void, Never>?
+    private(set) var firstDuration: Duration?
+
+    func sleep(_ duration: Duration) async throws {
+        if !firstSleepStarted {
+            firstSleepStarted = true
+            firstDuration = duration
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+            await withCheckedContinuation { firstSleepContinuation = $0 }
+            try Task.checkCancellation()
+            return
+        }
+        try await Task.sleep(for: .seconds(60))
+    }
+
+    func waitUntilFirstSleepStarted() async {
+        guard !firstSleepStarted else { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func releaseFirstSleep() {
+        firstSleepContinuation?.resume()
+        firstSleepContinuation = nil
     }
 }
 

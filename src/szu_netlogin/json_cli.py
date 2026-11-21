@@ -14,15 +14,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.szu_netlogin.contracts import AuthOutcome, AuthResult, SessionState
-from src.szu_netlogin.rust_core import RustCoreError, verify_abi
+from src.szu_netlogin.rust_core import RustCoreError, call as core_call, verify_abi
 from src.szu_netlogin.windows_product import WindowsCampusService, get_process_service
 
 
-_COMMANDS = {
-    "status", "check", "login", "force-login", "force-login-now", "logout", "pause", "resume", "open-settings", "diagnostics"
-}
 _PROVIDERS = {"auto", "dorm", "teaching"}
-_FORBIDDEN_KEYS = {"password", "secret", "token", "cookie", "authorization", "credentialvalue"}
 
 
 class RequestError(ValueError):
@@ -32,23 +28,12 @@ class RequestError(ValueError):
 def validate_request(request: Any) -> dict[str, Any]:
     if not isinstance(request, dict):
         raise RequestError("request must be one JSON object")
-    if _contains_forbidden_key(request):
-        raise RequestError("secret-bearing fields are forbidden")
-    allowed = {"schemaVersion", "requestId", "command", "provider", "interactive", "timeoutSeconds"}
-    if set(request) - allowed:
-        raise RequestError("request contains unsupported fields")
-    if request.get("schemaVersion") != 1:
-        raise RequestError("unsupported schema version")
-    request_id = str(request.get("requestId") or "")
-    if not 1 <= len(request_id) <= 128:
-        raise RequestError("requestId is required")
-    if request.get("command") not in _COMMANDS:
-        raise RequestError("unsupported command")
-    if request.get("provider", "auto") not in _PROVIDERS:
-        raise RequestError("unsupported provider")
-    timeout = request.get("timeoutSeconds", 15)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 120:
-        raise RequestError("timeoutSeconds is invalid")
+    try:
+        result = core_call("cli.validate_request", {"request": request})
+    except RustCoreError as exc:
+        raise RequestError(exc.code) from None
+    if result.get("valid") is not True:
+        raise RequestError(str(result.get("reason") or "invalid request"))
     return request
 
 
@@ -141,14 +126,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     return run()
-
-
-def _contains_forbidden_key(value: Any) -> bool:
-    if isinstance(value, dict):
-        return any(str(key).lower() in _FORBIDDEN_KEYS or _contains_forbidden_key(item) for key, item in value.items())
-    if isinstance(value, list):
-        return any(_contains_forbidden_key(item) for item in value)
-    return False
 
 
 def _result_payload(request_id, result, network_context, diagnostics):

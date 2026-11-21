@@ -67,6 +67,7 @@ public actor CampusNetworkCoordinator {
     private let operationLock: AuthenticationOperationLock
     private let operationWaitTimeout: Duration
     private var activeTask: Task<ProviderAuthResult, Never>?
+    private var activeStatusTask: Task<CampusCoordinatorStatus, Never>?
     private var operationBusy = false
     private var operationQueue: [UUID] = []
     private var machine: [String: Any]?
@@ -91,7 +92,7 @@ public actor CampusNetworkCoordinator {
         self.operationWaitTimeout = operationWaitTimeout
     }
 
-    public static let defaultOperationWaitTimeout = Duration.seconds(12)
+    public static let defaultOperationWaitTimeout = Duration.seconds(25)
 
     private var statusWaitTimeout: Duration { min(operationWaitTimeout, .seconds(5)) }
 
@@ -99,14 +100,20 @@ public actor CampusNetworkCoordinator {
 
     /// Serialize callers in arrival order and hold the cross-process lease for
     /// the duration of the operation. A zero timeout permits one immediate try.
-    private func acquireOperationSlot(timeout: Duration) async throws -> AuthenticationOperationLease? {
+    private func acquireOperationSlot(
+        timeout: Duration,
+        expectedGeneration: UInt64? = nil
+    ) async throws -> AuthenticationOperationLease? {
         let ticket = UUID()
         operationQueue.append(ticket)
         defer { operationQueue.removeAll { $0 == ticket } }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         repeat {
-            try Task.checkCancellation()
+            guard !Task.isCancelled else { return nil }
+            if let expectedGeneration, generation != expectedGeneration {
+                return nil
+            }
             if !operationBusy, operationQueue.first == ticket,
                let lease = try operationLock.tryAcquire() {
                 operationBusy = true
@@ -114,7 +121,11 @@ public actor CampusNetworkCoordinator {
             }
             let now = clock.now
             guard now < deadline else { return nil }
-            try await clock.sleep(until: min(deadline, now.advanced(by: Self.operationPollInterval)))
+            do {
+                try await clock.sleep(until: min(deadline, now.advanced(by: Self.operationPollInterval)))
+            } catch is CancellationError {
+                return nil
+            }
         } while clock.now < deadline
         return nil
     }
@@ -128,10 +139,19 @@ public actor CampusNetworkCoordinator {
         self.settings = settings
     }
 
+    public func clearSafetyState(for providerID: CampusProviderID? = nil) {
+        var fields: [String: Any] = [:]
+        if let providerID {
+            fields["provider"] = providerID.rawValue
+        }
+        _ = try? send("clear_safety_state", fields)
+    }
+
     public func networkChanged(to newGeneration: UInt64) async {
         guard newGeneration != generation else { return }
         let oldGeneration = generation
         activeTask?.cancel()
+        activeStatusTask?.cancel()
         do {
             _ = try send("network_changed", ["generation": newGeneration])
         } catch {
@@ -209,8 +229,12 @@ public actor CampusNetworkCoordinator {
 
         let lease: AuthenticationOperationLease
         do {
-            guard let acquired = try await acquireOperationSlot(timeout: operationWaitTimeout) else {
-                return .blocked(fallback, "OPERATION_IN_PROGRESS")
+            guard let acquired = try await acquireOperationSlot(
+                timeout: operationWaitTimeout,
+                expectedGeneration: context.generation
+            ) else {
+                let code = context.generation != generation ? "ENV_NETWORK_CHANGED" : "OPERATION_IN_PROGRESS"
+                return .blocked(fallback, code)
             }
             lease = acquired
         } catch {
@@ -266,36 +290,50 @@ public actor CampusNetworkCoordinator {
         }
         let lease: AuthenticationOperationLease
         do {
-            guard let acquired = try await acquireOperationSlot(timeout: statusWaitTimeout) else {
-                return CampusCoordinatorStatus(errorCode: "OPERATION_IN_PROGRESS")
+            guard let acquired = try await acquireOperationSlot(
+                timeout: statusWaitTimeout,
+                expectedGeneration: context.generation
+            ) else {
+                let code = context.generation != generation ? "ENV_NETWORK_CHANGED" : "OPERATION_IN_PROGRESS"
+                return CampusCoordinatorStatus(errorCode: code)
             }
             lease = acquired
         } catch {
             return CampusCoordinatorStatus(errorCode: Self.errorCode(error))
         }
         defer { releaseOperationSlot(lease) }
-        do {
-            let (decision, probes) = try await select(.status, context: context)
-            if let errorCode = decision["error_code"] as? String {
-                return CampusCoordinatorStatus(errorCode: errorCode)
+        let task = Task {
+            do {
+                let (decision, probes) = try await select(.status, context: context)
+                if let errorCode = decision["error_code"] as? String {
+                    return CampusCoordinatorStatus(errorCode: errorCode)
+                }
+                guard let id = Self.providerID(decision),
+                      let provider = provider(id), let probe = probes[id] else {
+                    return CampusCoordinatorStatus(errorCode: "INTERNAL_ERROR")
+                }
+                let session = await provider.sessionStatus(
+                    context, probe: probe, username: usernames[id] ?? ""
+                )
+                let result = try transition("session", .status, context, fields: [
+                    "provider": id.rawValue, "session": Self.sessionFacts(session),
+                ])
+                if let errorCode = result["error_code"] as? String {
+                    return CampusCoordinatorStatus(providerID: id, errorCode: errorCode)
+                }
+                return CampusCoordinatorStatus(providerID: id, session: session, errorCode: session.errorCode)
+            } catch {
+                return CampusCoordinatorStatus(errorCode: Self.errorCode(error))
             }
-            guard let id = Self.providerID(decision),
-                  let provider = provider(id), let probe = probes[id] else {
-                return CampusCoordinatorStatus(errorCode: "INTERNAL_ERROR")
-            }
-            let session = await provider.sessionStatus(
-                context, probe: probe, username: usernames[id] ?? ""
-            )
-            let result = try transition("session", .status, context, fields: [
-                "provider": id.rawValue, "session": Self.sessionFacts(session),
-            ])
-            if let errorCode = result["error_code"] as? String {
-                return CampusCoordinatorStatus(providerID: id, errorCode: errorCode)
-            }
-            return CampusCoordinatorStatus(providerID: id, session: session, errorCode: session.errorCode)
-        } catch {
-            return CampusCoordinatorStatus(errorCode: Self.errorCode(error))
         }
+        activeStatusTask = task
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        activeStatusTask = nil
+        return result
     }
 
     private func perform(
@@ -325,7 +363,11 @@ public actor CampusNetworkCoordinator {
             let session = await provider.sessionStatus(context, probe: probe, username: username)
             let gate = try transition(
                 "session", operation, context, requested: requested, automatic: automatic,
-                fields: ["provider": id.rawValue, "session": Self.sessionFacts(session)]
+                fields: [
+                    "provider": id.rawValue,
+                    "session": Self.sessionFacts(session),
+                    "now": clock().timeIntervalSince1970,
+                ]
             )
             switch gate["action"] as? String {
             case "unchanged":
@@ -366,7 +408,10 @@ public actor CampusNetworkCoordinator {
         }
         let gate = try transition(
             "credential", operation, context, requested: requested, automatic: automatic,
-            fields: ["provider": id.rawValue]
+            fields: [
+                "provider": id.rawValue,
+                "now": clock().timeIntervalSince1970,
+            ]
         )
         guard gate["action"] as? String == "login" else {
             return blocked(gate, fallback: id)

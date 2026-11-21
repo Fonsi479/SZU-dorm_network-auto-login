@@ -33,6 +33,31 @@ struct HTTPTransportTests {
         #expect(await transport.sourceIPs == ["192.0.2.27", "192.0.2.27"])
     }
 
+    @Test("a partially reachable campus route is distinct from a total outage")
+    func partialCampusEgress() async {
+        let configuration = AppConfiguration.default
+        let context = CampusNetworkContext(
+            generation: 0,
+            sourceIP: "192.0.2.27",
+            sourceRouteBound: true,
+            dormPortalIdentityVerified: true
+        )
+        for (hosts, expected) in [
+            (["captive.apple.com"], "CAMPUS_EGRESS_PARTIAL"),
+            (["www.baidu.com"], "CAMPUS_EGRESS_PARTIAL"),
+            ([], "CAMPUS_EGRESS_UNAVAILABLE"),
+        ] {
+            let probe = CampusDirectEgressProbe(
+                configuration: configuration,
+                transport: RecordingDirectTransport(reachableHosts: Set(hosts)),
+                logger: AppLogger(fileURL: temporaryHTTPLogURL())
+            )
+            let result = await probe.check(context: context)
+            #expect(!result.available)
+            #expect(result.evidenceCode == expected)
+        }
+    }
+
     @Test("URLSession transport clears proxy configuration")
     func transportClearsProxyConfiguration() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -158,6 +183,12 @@ struct HTTPTransportTests {
 private actor RecordingDirectTransport: HTTPTransporting {
     private var recordedSourceIPs: [String] = []
 
+    let reachableHosts: Set<String>
+
+    init(reachableHosts: Set<String> = ["captive.apple.com", "www.baidu.com"]) {
+        self.reachableHosts = reachableHosts
+    }
+
     var sourceIPs: [String] {
         recordedSourceIPs
     }
@@ -170,6 +201,7 @@ private actor RecordingDirectTransport: HTTPTransporting {
         sourceIP: String?
     ) async throws -> HTTPResponse {
         recordedSourceIPs.append(sourceIP ?? "")
+        guard reachableHosts.contains(url.host ?? "") else { throw URLError(.timedOut) }
         return HTTPResponse(
             statusCode: 200,
             headers: [:],

@@ -11,22 +11,25 @@
     "rust/core/Cargo.lock": "3793ea703696017e336656093f824ac1fa952383b95b470be7964c7900c68f1a",
     "rust/core/Cargo.toml": "894f688dc17c4e415593df3fe6d24b0727fe1ea9f401cbeae6dac91ba37a5593",
     "rust/core/include/szu_core.h": "62a980ce4d4b60e855903efd72e594cab6074d68734b16a649d81ba9dc4c8f33",
-    "rust/core/src/coordinator.rs": "89eb62240d71decec41db8af10b39a671f1147314a4b8d04f7888e8f9464d9d1",
-    "rust/core/src/dorm/portal.rs": "79a66ca6013837cd204998268ffece6558f7cd007ae9476feecb183ba65438d5",
-    "rust/core/src/dorm/session.rs": "1d447c2ed84b44849a7dfa3a2c7281a25d71ef8a95cc25087f768b56047d9d18",
-    "rust/core/src/dorm.rs": "6d9b660d1ef9bc5f3f7439627a0ce5f14334a48e7743f4ff3e53c8ac3586ba29",
+    "rust/core/src/cli.rs": "ff61542153060d7d73b2040f9b61e6fbf56190c7986486f34c63d281c6d14f46",
+    "rust/core/src/config.rs": "64fbc2f213e2ac9536508975d73c981d7044444b6e20b6bc25fab75a23860e10",
+    "rust/core/src/coordinator.rs": "8f0fe0c0a4bad8bab98abdcae0f6e972d3cf5ca270bd9d17ac8b2742a803256e",
+    "rust/core/src/dorm/portal.rs": "4cb0da5f0b1b4adfab401bbc7c61c028ac2267a32bd3cff60c77e9a65e64c1c9",
+    "rust/core/src/dorm/session.rs": "482140d638bfcb9d5e7a6d49406b28de8c07661c1ad818c6093c2bd87984c389",
+    "rust/core/src/dorm.rs": "56d415b15dbd36e59d1424f843a98215393be9544a3803ae962b7f0249a5d861",
     "rust/core/src/environment.rs": "fd6d6de8ea073e18e77ad810289a81463210582667590ef93b9e428fcb7e5f1c",
-    "rust/core/src/lib.rs": "b4915005a359dc42aed739c005668bf82a5076bb21e6a5b130a3bf14bb4d486a",
+    "rust/core/src/lib.rs": "f704b5a10daeb16f4c30163d78f88ec351b73177ae735a142e320afcf1073fda",
+    "rust/core/src/redact.rs": "aba7e8ea5446d6bbb9c677c1d6be9a3c306c3aa7e87000d4e8264654be5cbf45",
     "rust/core/src/scheduler.rs": "073b024a8a2840f12e65775d144dfc3f50841e19e777287f8cd728394bd88d69",
     "rust/core/src/teaching/crypto.rs": "01f98ad1ae85da3391e2f6a09ec20591f4e2aabdb8f55d14f22e929b640bf749",
-    "rust/core/src/teaching/flow.rs": "ed130361d9d27d897110241d919584d3c0d5a1f429a1b44387d1db37c45c5845",
-    "rust/core/src/teaching.rs": "94c4bcb0d07f126046696a90b39bb0bad975d47aa4e1446d3e658f946aec39da",
+    "rust/core/src/teaching/flow.rs": "f4db60f959b97155550ba99fdb6d52b15e37587156286a9eaf557eef0275081e",
+    "rust/core/src/teaching.rs": "efbf2e662283527d8444953c3be6657576fe622ddcae96d19034925564edb0e7",
     "scripts/prepare_macos_rust.py": "6ef3ec999249a15675e084bb974a131278c0e363b8f3b6c3b2884d5f147efb82"
   },
   "artifact": {
     "Info.plist": "f824d8d26f328e23ea6238a8da47c2d8c2e99699c770b4b12e6108c6c090006a",
     "macos-arm64_x86_64/Headers/module.modulemap": "ec84e1c99110f5a8226712342f2933953e84cda7de0b737ddbd98f30b7febb2e",
     "macos-arm64_x86_64/Headers/szu_core.h": "62a980ce4d4b60e855903efd72e594cab6074d68734b16a649d81ba9dc4c8f33",
-    "macos-arm64_x86_64/libszu_core.a": "e7d0e8df8f719ab940434d5f1236dca48829c0dd2a212122878f50ce1c66b8f3"
+    "macos-arm64_x86_64/libszu_core.a": "9c7045435a6f8c2d4bbd9b4ca19326303913128b44ec50a6918e6f082da3fbfd"
   }
 }

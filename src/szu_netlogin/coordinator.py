@@ -97,6 +97,20 @@ class CampusNetworkCoordinator:
             self.providers = {provider.provider_id: provider for provider in providers}
             self.settings = settings
 
+    def clear_provider_state(self, provider_id: str | None = None) -> None:
+        with self._generation_lock:
+            if self._machine is None:
+                return
+            payload: dict[str, Any] = {"machine": self._machine}
+            if provider_id is not None:
+                payload["provider"] = provider_id
+            try:
+                reply = call("coordinator.clear_safety_state", payload)
+                if isinstance(reply.get("machine"), dict):
+                    self._machine = reply["machine"]
+            except RustCoreError:
+                pass
+
     def login(
         self,
         context: Context,
@@ -177,6 +191,7 @@ class CampusNetworkCoordinator:
             decision = self._transition(
                 "session", context, providers, common,
                 provider=provider_id, session=self._session_facts(session),
+                now=self.clock(),
             )
             if decision["action"] == "unchanged":
                 result = AuthResult(
@@ -225,7 +240,10 @@ class CampusNetworkCoordinator:
         with self._generation_lock:
             if self.providers.get(provider_id) is not provider:
                 return self._blocked(provider_id, "OPERATION_CANCELLED")
-            gate = self._transition("credential", context, providers, common, provider=provider_id)
+            gate = self._transition(
+                "credential", context, providers, common,
+                provider=provider_id, now=self.clock(),
+            )
             if gate["action"] != "login":
                 return self._blocked(provider_id, gate["error_code"])
             loader = (

@@ -104,12 +104,16 @@ extension AppModel {
         }
         guard automation.startProbe(
             operation: {
-                let recovery = allowAutoLogin
-                    ? await embeddedRuntime.recoverAutomatically()
-                    : nil
+                if allowAutoLogin {
+                    let recovery = await embeddedRuntime.recoverAutomatically()
+                    return CampusRefreshResult(
+                        snapshot: await embeddedRuntime.currentProductSnapshot(),
+                        recovery: recovery
+                    )
+                }
                 return CampusRefreshResult(
                     snapshot: await embeddedRuntime.refreshProduct(),
-                    recovery: recovery
+                    recovery: nil
                 )
             },
             completion: { [weak self] result in
@@ -204,11 +208,17 @@ extension AppModel {
                 statusTone = .warning
             }
         }
+        let visibleErrorCode: String? = if lifecycle == "online",
+                                           snapshot.lastErrorCode == "SESSION_ONLINE" {
+            nil
+        } else {
+            snapshot.lastErrorCode
+        }
         statusDetail = [
             "Provider：\(snapshot.category.rawValue)",
             "会话：\(lifecycle)",
             Self.onlineDeviceSummary(snapshot),
-            snapshot.lastErrorCode.map { "错误码：\($0)" },
+            visibleErrorCode.map { "错误码：\($0)" },
         ].compactMap { $0 }.joined(separator: "  ·  ")
         logger.info(
             "双 Provider 状态：category=\(snapshot.category.rawValue) lifecycle=\(lifecycle)"

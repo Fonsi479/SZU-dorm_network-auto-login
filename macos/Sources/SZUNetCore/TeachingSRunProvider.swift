@@ -126,7 +126,7 @@ public actor TeachingSRunProvider: NetworkAuthProvider {
         username: String
     ) async -> ProviderSessionResult {
         do {
-            let result = try await run(action: "status", probe: probe, username: username)
+            let result = try await run(action: "status", context: context, probe: probe, username: username)
             guard let state = (result["state"] as? String).flatMap(ProviderSessionState.init(rawValue:)) else {
                 throw SZUNetError.portal("INTERNAL_ERROR")
             }
@@ -150,7 +150,7 @@ public actor TeachingSRunProvider: NetworkAuthProvider {
         username: String,
         credential: CredentialHandle
     ) async -> ProviderAuthResult {
-        await authenticate(action: "login", probe: probe, username: username, credential: credential)
+        await authenticate(action: "login", context: context, probe: probe, username: username, credential: credential)
     }
 
     public func logout(
@@ -158,13 +158,14 @@ public actor TeachingSRunProvider: NetworkAuthProvider {
         probe: ProviderProbe,
         username: String
     ) async -> ProviderAuthResult {
-        await authenticate(action: "logout", probe: probe, username: username)
+        await authenticate(action: "logout", context: context, probe: probe, username: username)
     }
 
     public func cancelPendingOperations(generation: UInt64) async {}
 
     private func authenticate(
         action: String,
+        context: CampusNetworkContext,
         probe: ProviderProbe,
         username: String,
         credential: CredentialHandle? = nil
@@ -172,6 +173,7 @@ public actor TeachingSRunProvider: NetworkAuthProvider {
         do {
             let result = try await run(
                 action: action,
+                context: context,
                 probe: probe,
                 username: username,
                 credential: credential
@@ -198,10 +200,21 @@ public actor TeachingSRunProvider: NetworkAuthProvider {
 
     private func run(
         action: String,
+        context networkContext: CampusNetworkContext,
         probe: ProviderProbe,
         username: String,
         credential: CredentialHandle? = nil
     ) async throws -> [String: Any] {
+        var defaultDomainSuffix = ""
+        if let portalURL = probe.portalURL, !networkContext.portalHTML.isEmpty {
+            let discovered = try SRunPortalDiscovery.discover(
+                entryURL: portalURL,
+                pageHTML: networkContext.portalHTML,
+                sourceIP: probe.sourceIP,
+                allowedHosts: allowedHosts
+            )
+            defaultDomainSuffix = discovered.defaultDomainSuffix
+        }
         let context: [String: Any] = [
             "action": action,
             "portal_url": probe.portalURL?.absoluteString ?? "",
@@ -211,6 +224,7 @@ public actor TeachingSRunProvider: NetworkAuthProvider {
             "client_ip": probe.clientIP,
             "acid": probe.acid,
             "username": username,
+            "default_domain_suffix": defaultDomainSuffix,
         ]
         var input: [String: Any] = ["step": ["phase": "start"]]
         while true {

@@ -112,7 +112,7 @@ public final class DiagnosticReportBuilder {
             logger.tail(maxLines: 80).isEmpty ? "日志为空" : logger.tail(maxLines: 80),
             "",
         ]
-        return AppLogger.redact(lines.joined(separator: "\n"))
+        return AppLogger.redact(lines.joined(separator: "\n"), maxLength: nil)
     }
 
     public static func legacyLaunchAgents() -> [URL] {

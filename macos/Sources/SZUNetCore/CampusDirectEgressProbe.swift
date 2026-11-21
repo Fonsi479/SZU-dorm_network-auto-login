@@ -15,7 +15,7 @@ public protocol CampusDirectEgressProbing: Sendable {
 }
 
 public final class CampusDirectEgressProbe: CampusDirectEgressProbing, @unchecked Sendable {
-    private let configuration: AppConfiguration
+    private let configurationProvider: @Sendable () -> AppConfiguration
     private let networkProbe: NetworkProbe
 
     public init(
@@ -23,7 +23,16 @@ public final class CampusDirectEgressProbe: CampusDirectEgressProbing, @unchecke
         transport: HTTPTransporting = URLSessionHTTPTransport(),
         logger: AppLogger = AppLogger()
     ) {
-        self.configuration = configuration
+        self.configurationProvider = { configuration }
+        networkProbe = NetworkProbe(transport: transport, logger: logger)
+    }
+
+    public init(
+        configurationProvider: @escaping @Sendable () -> AppConfiguration,
+        transport: HTTPTransporting = URLSessionHTTPTransport(),
+        logger: AppLogger = AppLogger()
+    ) {
+        self.configurationProvider = configurationProvider
         networkProbe = NetworkProbe(transport: transport, logger: logger)
     }
 
@@ -37,7 +46,7 @@ public final class CampusDirectEgressProbe: CampusDirectEgressProbing, @unchecke
             )
         }
         let status = await networkProbe.probeCampusEgress(
-            configuration: configuration,
+            configuration: configurationProvider(),
             status: NetworkStatus(
                 gatewayReachable: true,
                 campusInternetOK: false,
@@ -46,6 +55,9 @@ public final class CampusDirectEgressProbe: CampusDirectEgressProbing, @unchecke
                 internetReason: "not_probed"
             )
         )
+        if status.internetReason == NetworkProbe.partialEgressReason {
+            return CampusDirectEgressResult(available: false, evidenceCode: "CAMPUS_EGRESS_PARTIAL")
+        }
         return CampusDirectEgressResult(
             available: status.campusInternetOK,
             evidenceCode: status.campusInternetOK

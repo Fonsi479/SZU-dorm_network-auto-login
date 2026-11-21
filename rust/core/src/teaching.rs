@@ -128,12 +128,85 @@ fn discover(portal: &Url, html: &str, source_ip: &str) -> Result<Value, String> 
     }
     let acid = acids.pop_first().ok_or(MISSING_ACID)?;
     let client_ip = ips.pop_first().ok_or(MISSING_IP)?;
+    let default_domain_suffix = domain_suffix(html)?.unwrap_or_default();
     Ok(json!({
         "acid": acid,
         "client_ip": client_ip.to_string(),
         "portal_host": portal.host_str(),
+        "default_domain_suffix": default_domain_suffix,
         "evidence": evidence,
     }))
+}
+
+fn domain_suffix(html: &str) -> Result<Option<String>, String> {
+    static STRIP_NOISE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>").unwrap()
+    });
+    static SELECT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<select\b([^>]*)>(.*?)</select\s*>").unwrap());
+    static OPTION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<option\b([^>]*)>(.*?)</option\s*>").unwrap());
+    static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+    static DOMAIN_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^@[A-Za-z0-9][A-Za-z0-9._-]{0,62}$").unwrap());
+
+    let safe_html = STRIP_NOISE.replace_all(html, "");
+    let mut domain_selects = Vec::new();
+    for caps in SELECT_RE.captures_iter(&safe_html) {
+        let attrs = &caps[1];
+        let id = html_attr(attrs, "id").map(|v| v.to_ascii_lowercase());
+        let name = html_attr(attrs, "name").map(|v| v.to_ascii_lowercase());
+        if id.as_deref() == Some("domain") || name.as_deref() == Some("domain") {
+            domain_selects.push(caps[2].to_owned());
+        }
+    }
+    if domain_selects.len() > 1 {
+        return Err(CONFIG_CONFLICT.into());
+    }
+    let Some(contents) = domain_selects.into_iter().next() else {
+        return Ok(None);
+    };
+    let options: Vec<(String, String)> = OPTION_RE
+        .captures_iter(&contents)
+        .map(|caps| (caps[1].to_owned(), caps[2].to_owned()))
+        .collect();
+    if options.is_empty() {
+        return Err(PORTAL_IDENTITY.into());
+    }
+    let (attrs, label) = options
+        .iter()
+        .find(|(attrs, _)| has_html_attr(attrs, "selected"))
+        .unwrap_or(&options[0]);
+    let value = if let Some(explicit) = html_attr(attrs, "value") {
+        explicit
+    } else {
+        TAG_RE.replace_all(label, "").trim().to_owned()
+    };
+    if value.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    if !DOMAIN_RE.is_match(&value) {
+        return Err(PORTAL_IDENTITY.into());
+    }
+    Ok(Some(value))
+}
+
+fn html_attr(attrs: &str, name: &str) -> Option<String> {
+    let pattern = format!(
+        r#"(?i)(?:^|\s){}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,
+        regex::escape(name)
+    );
+    let re = Regex::new(&pattern).ok()?;
+    let caps = re.captures(attrs)?;
+    caps.get(1)
+        .or_else(|| caps.get(2))
+        .or_else(|| caps.get(3))
+        .map(|m| m.as_str().to_owned())
+}
+
+fn has_html_attr(attrs: &str, name: &str) -> bool {
+    let pattern = format!(r"(?i)(?:^|\s){}(?:\s*=|\s|$)", regex::escape(name));
+    Regex::new(&pattern).is_ok_and(|re| re.is_match(attrs))
 }
 
 fn valid_acid(value: &str) -> bool {

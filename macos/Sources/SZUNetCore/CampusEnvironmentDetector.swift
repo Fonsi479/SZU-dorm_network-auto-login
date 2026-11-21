@@ -27,8 +27,26 @@ public protocol CampusEnvironmentDetecting: Sendable {
     ) async -> CampusDetection
 }
 
+public struct TeachingPortalEntryResult: Equatable, Sendable {
+    public var html: String
+    public var finalURL: URL
+
+    public init(html: String, finalURL: URL) {
+        self.html = html
+        self.finalURL = finalURL
+    }
+}
+
 public protocol TeachingPortalEntryLoading: Sendable {
     func loadEntry(url: URL, sourceIP: String) async throws -> String
+    func loadEntryResult(url: URL, sourceIP: String) async throws -> TeachingPortalEntryResult
+}
+
+public extension TeachingPortalEntryLoading {
+    func loadEntryResult(url: URL, sourceIP: String) async throws -> TeachingPortalEntryResult {
+        let html = try await loadEntry(url: url, sourceIP: sourceIP)
+        return TeachingPortalEntryResult(html: html, finalURL: url)
+    }
 }
 
 public final class SourceBoundTeachingPortalLoader: TeachingPortalEntryLoading, @unchecked Sendable {
@@ -39,22 +57,43 @@ public final class SourceBoundTeachingPortalLoader: TeachingPortalEntryLoading, 
     }
 
     public func loadEntry(url: URL, sourceIP: String) async throws -> String {
-        let response = try await transport.get(
-            url,
-            query: [:],
-            headers: ["Accept": "text/html"],
-            timeout: 8,
-            sourceIP: sourceIP
-        )
-        guard response.statusCode == 200, response.finalURL.host == url.host else {
+        try await loadEntryResult(url: url, sourceIP: sourceIP).html
+    }
+
+    public func loadEntryResult(url: URL, sourceIP: String) async throws -> TeachingPortalEntryResult {
+        guard let expectedHost = url.host?.lowercased(), url.scheme?.lowercased() == "https" else {
             throw SZUNetError.network("ENV_PORTAL_IDENTITY_UNVERIFIED")
         }
-        return response.bodyText
+        var currentURL = url
+        for _ in 0 ... 3 {
+            let response = try await transport.get(
+                currentURL,
+                query: [:],
+                headers: ["Accept": "text/html"],
+                timeout: 8,
+                sourceIP: sourceIP
+            )
+            if (300..<400).contains(response.statusCode),
+               let location = response.headers.first(where: { $0.key.lowercased() == "location" })?.value,
+               let redirected = URL(string: location, relativeTo: currentURL)?.absoluteURL,
+               redirected.scheme?.lowercased() == "https",
+               redirected.host?.lowercased() == expectedHost {
+                currentURL = redirected
+                continue
+            }
+            guard response.statusCode == 200,
+                  response.finalURL.scheme?.lowercased() == "https",
+                  response.finalURL.host?.lowercased() == expectedHost else {
+                throw SZUNetError.network("ENV_PORTAL_IDENTITY_UNVERIFIED")
+            }
+            return TeachingPortalEntryResult(html: response.bodyText, finalURL: response.finalURL)
+        }
+        throw SZUNetError.network("ENV_PORTAL_IDENTITY_UNVERIFIED")
     }
 }
 
 public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unchecked Sendable {
-    private let legacyConfiguration: AppConfiguration
+    private let legacyConfigurationProvider: @Sendable () -> AppConfiguration
     private let networkProbe: NetworkProbing
     private let routeResolver: SourceRouteResolving
     private let teachingLoader: TeachingPortalEntryLoading
@@ -65,7 +104,19 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
         routeResolver: SourceRouteResolving = SourceRouteResolver(),
         teachingLoader: TeachingPortalEntryLoading = SourceBoundTeachingPortalLoader()
     ) {
-        self.legacyConfiguration = legacyConfiguration
+        self.legacyConfigurationProvider = { legacyConfiguration }
+        self.networkProbe = networkProbe
+        self.routeResolver = routeResolver
+        self.teachingLoader = teachingLoader
+    }
+
+    public init(
+        legacyConfigurationProvider: @escaping @Sendable () -> AppConfiguration,
+        networkProbe: NetworkProbing = NetworkProbe(),
+        routeResolver: SourceRouteResolving = SourceRouteResolver(),
+        teachingLoader: TeachingPortalEntryLoading = SourceBoundTeachingPortalLoader()
+    ) {
+        self.legacyConfigurationProvider = legacyConfigurationProvider
         self.networkProbe = networkProbe
         self.routeResolver = routeResolver
         self.teachingLoader = teachingLoader
@@ -75,17 +126,23 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
         generation: UInt64,
         configuration: CampusProductConfiguration
     ) async -> CampusDetection {
+        let legacyConfiguration = legacyConfigurationProvider()
         let dormStatus: NetworkStatus
         let dormVerified: Bool
         if configuration.dorm.enabled {
-            dormStatus = networkProbe.probeGateway(configuration: legacyConfiguration)
-            let dormEnvironment = networkProbe.classify(
-                configuration: legacyConfiguration,
-                status: dormStatus
-            )
-            dormVerified = dormStatus.gatewayReachable
-                && dormEnvironment.autoLoginAvailable
-                && !dormStatus.sourceIP.isEmpty
+            let probe = networkProbe
+            let (status, environment) = await Self.runBlocking {
+                let status = probe.probeGateway(configuration: legacyConfiguration)
+                let environment = probe.classify(
+                    configuration: legacyConfiguration,
+                    status: status
+                )
+                return (status, environment)
+            }
+            dormStatus = status
+            dormVerified = status.gatewayReachable
+                && environment.autoLoginAvailable
+                && !status.sourceIP.isEmpty
         } else {
             dormStatus = NetworkStatus(gatewayReachable: false, campusInternetOK: false)
             dormVerified = false
@@ -96,6 +153,7 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 sourceIP: dormStatus.sourceIP,
                 dorm: dormVerified,
                 teaching: false,
+                probesOffCampus: configuration.dorm.enabled && !dormStatus.gatewayReachable,
                 errorCode: configuration.dorm.enabled ? nil : "PROVIDER_DISABLED"
             )
         }
@@ -109,26 +167,41 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 errorCode: "ENV_PORTAL_IDENTITY_UNVERIFIED"
             )
         }
-        let teachingRoute = routeResolver.resolve(host: teachingHost, port: 443, timeout: 3)
+        let resolver = routeResolver
+        let teachingRoute = await Self.runBlocking {
+            resolver.resolve(host: teachingHost, port: 443, timeout: 3)
+        }
         var teachingVerified = false
         var teachingHTML = ""
+        var resolvedTeachingURL = teachingURL
         if teachingRoute.reachable, !teachingRoute.sourceIP.isEmpty {
-            if let loaded = try? await teachingLoader.loadEntry(url: teachingURL, sourceIP: teachingRoute.sourceIP),
+            if let loaded = try? await teachingLoader.loadEntryResult(url: teachingURL, sourceIP: teachingRoute.sourceIP),
                (try? SRunPortalDiscovery.discover(
-                    entryURL: teachingURL,
-                    pageHTML: loaded,
+                    entryURL: loaded.finalURL,
+                    pageHTML: loaded.html,
                     sourceIP: teachingRoute.sourceIP
                )) != nil {
                 teachingVerified = true
-                teachingHTML = loaded
+                teachingHTML = loaded.html
+                resolvedTeachingURL = loaded.finalURL
             }
         }
         let sourceIP = teachingVerified ? teachingRoute.sourceIP : dormStatus.sourceIP
         return detection(
             generation: generation, sourceIP: sourceIP, dorm: dormVerified, teaching: teachingVerified,
             probesOffCampus: configuration.dorm.enabled && !dormStatus.gatewayReachable && !teachingRoute.reachable,
-            portalURL: teachingVerified ? teachingURL : nil, portalHTML: teachingHTML, errorCode: nil
+            portalURL: teachingVerified ? resolvedTeachingURL : nil, portalHTML: teachingHTML, errorCode: nil
         )
+    }
+
+    private static func runBlocking<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: work())
+            }
+        }
     }
 
     private func detection(

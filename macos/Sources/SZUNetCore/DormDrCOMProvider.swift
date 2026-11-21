@@ -117,3 +117,23 @@ public actor DormDrCOMProvider: NetworkAuthProvider {
         )
     }
 }
+
+enum DormDrCOMErrorCode {
+    static func login(_ reason: String) -> String {
+        let decision = DormRust.call("provider_result", [
+            "status": "failed",
+            "reason": reason,
+            "logout": false,
+        ])
+        return decision["error_code"] as? String ?? "INTERNAL_ERROR"
+    }
+
+    static func logout(_ reason: String) -> String {
+        let decision = DormRust.call("provider_result", [
+            "status": "failed",
+            "reason": reason,
+            "logout": true,
+        ])
+        return decision["error_code"] as? String ?? "INTERNAL_ERROR"
+    }
+}

@@ -108,9 +108,7 @@ public enum AccountMatch: String, Codable, Equatable, Sendable {
     case unknown
 }
 
-/// The Dorm portal enforces a fixed three-device account limit.  Keep this
-/// policy in Core so every caller (manual login, automation, and the embedded
-/// product) makes the same fail-closed decision without reading a local MAC.
+/// Reference limit shown alongside the portal’s latest occupancy report.
 public enum CampusOnlineDevicePolicy {
     public static let dormLimit = 3
 }
@@ -158,12 +156,7 @@ public struct ProviderSessionResult: Equatable, Sendable {
         self.retryable = retryable
     }
 
-    public var isAtOnlineDeviceLimit: Bool {
-        guard let count = onlineDeviceCount,
-              let limit = onlineDeviceLimit,
-              limit > 0 else { return false }
-        return count >= limit
-    }
+
 }
 
 public enum ProviderAuthOutcome: String, Codable, Equatable, Sendable {

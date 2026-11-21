@@ -22,7 +22,7 @@ szu-campus-netctl --json
 ```
 
 - `login` 仍受环境安全门控。
-- `force-login` 只接受明确的人工交互请求，用于用户确认后的 Dorm 三设备切换；自动登录和 `interactive=false` 必须安全阻止。服务端自行选择被下线的旧设备。
+- `force-login` 只接受明确的人工交互请求，仅用于 Dorm；自动登录和 `interactive=false` 必须安全阻止。macOS 为兼容旧调用接受此命令，并执行与普通 Dorm 手动登录相同的会话校验。
 - `interactive=false` 时，缺凭据或需用户确认直接返回错误，不弹窗。
 - `diagnostics` 默认只返回摘要；导出文件需要用户交互。
 - `status` 与 `diagnostics` 在一次性 CLI 进程内执行只读刷新，不能复用空的进程内缓存。

@@ -3,16 +3,30 @@ import Foundation
 public final class DrCOMClient {
     public static let userAgent = NetworkProbe.userAgent
 
-    private let configuration: AppConfiguration
+    private let configurationProvider: () -> AppConfiguration
     private let transport: HTTPTransporting
     private let logger: AppLogger
+
+    private var configuration: AppConfiguration {
+        configurationProvider()
+    }
 
     public init(
         configuration: AppConfiguration,
         transport: HTTPTransporting = PortalHTTPTransport(),
         logger: AppLogger = AppLogger()
     ) {
-        self.configuration = configuration
+        self.configurationProvider = { configuration }
+        self.transport = transport
+        self.logger = logger
+    }
+
+    public init(
+        configurationProvider: @escaping @Sendable () -> AppConfiguration,
+        transport: HTTPTransporting = PortalHTTPTransport(),
+        logger: AppLogger = AppLogger()
+    ) {
+        self.configurationProvider = configurationProvider
         self.transport = transport
         self.logger = logger
     }
@@ -48,12 +62,19 @@ public final class DrCOMClient {
         guard !sourceIP.isEmpty else {
             return LoginResult(status: .failed, reason: "source_ip_unverified")
         }
-        let query = buildLoginParameters(username: username, password: password, sourceIP: sourceIP)
+        let nonce = String(Int.random(in: 500 ... 10_499))
+        let query = PortalRequestBuilder.login(
+            configuration: configuration,
+            username: username,
+            password: password,
+            sourceIP: sourceIP,
+            nonce: nonce
+        )
         guard !query.isEmpty else { return LoginResult(status: .failed, reason: "internal_error") }
         var arguments: [String: Any] = ["recover_ambiguous": true]
         do {
             let response = try await transport.get(
-                loginURL, query: query, headers: endpoints.headers(refererURL: loginURL),
+                loginURL, query: query, headers: endpoints.headers(),
                 timeout: timeout, sourceIP: sourceIP
             )
             arguments["http_status"] = response.statusCode
@@ -68,10 +89,30 @@ public final class DrCOMClient {
         }
 
         var step = DormRust.call("login_step", arguments)
+        if step["fetch_err_code"] as? Bool == true, let errCodeURL = endpoints.errCodeURL {
+            let errQuery = PortalRequestBuilder.errCode(
+                configuration: configuration,
+                sourceIP: sourceIP,
+                nonce: String(Int.random(in: 500 ... 10_499))
+            )
+            if let errResponse = try? await transport.get(
+                errCodeURL, query: errQuery, headers: endpoints.headers(refererURL: loginURL),
+                timeout: min(timeout, 4), sourceIP: sourceIP
+            ), (200..<300).contains(errResponse.statusCode) {
+                arguments["err_code_text"] = errResponse.bodyText
+            } else {
+                arguments["err_code_text"] = ""
+            }
+            step = DormRust.call("login_step", arguments)
+        }
         if step["verify"] as? Bool == true {
             let confirmed = await PortalSessionReader(
                 configuration: configuration, transport: transport, logger: logger
-            ).verifyLogin(username: username, sourceIP: sourceIP)
+            ).verifyLogin(
+                username: username,
+                sourceIP: sourceIP,
+                serviceUnavailable: step["service_unavailable"] as? Bool == true
+            )
             if let confirmed { arguments["verification"] = confirmed } else { arguments["verification"] = NSNull() }
             step = DormRust.call("login_step", arguments)
         }

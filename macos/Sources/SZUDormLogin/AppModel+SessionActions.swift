@@ -99,8 +99,6 @@ extension AppModel {
 
     private static func actionDetail(for result: ProviderAuthResult) -> String {
         switch result.errorCode {
-        case "AUTH_DEVICE_LIMIT":
-            return "账号已有 3 台设备在线，普通登录已阻止以避免挤下其他设备。若确需切换，请在完整设置页面确认，或显式运行 --force-login。"
         case let code? where !code.isEmpty:
             return code
         default:

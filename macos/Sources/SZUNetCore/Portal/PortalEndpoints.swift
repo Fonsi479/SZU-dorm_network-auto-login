@@ -4,6 +4,7 @@ struct PortalEndpoints {
     let configuration: AppConfiguration
 
     var loginURL: URL? { endpoint("login") }
+    var errCodeURL: URL? { endpoint("err_code") }
     var pageURL: URL? { endpoint("page") }
     var statusURL: URL? { endpoint("status") }
 
