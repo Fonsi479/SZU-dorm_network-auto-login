@@ -1,8 +1,9 @@
 import Foundation
+import OSLog
 
 public struct AutoLoginBackoff: Equatable {
     public let intervals: [TimeInterval]
-    public private(set) var failureIndex: Int
+    public private(set) var failureIndex = 0
     public private(set) var nextAttempt: Date
 
     public init(
@@ -12,39 +13,49 @@ public struct AutoLoginBackoff: Equatable {
     ) {
         precondition(!intervals.isEmpty)
         self.intervals = intervals
-        self.failureIndex = 0
         self.nextAttempt = now.addingTimeInterval(initialDelay)
     }
 
-    public var currentInterval: TimeInterval {
-        intervals[failureIndex]
-    }
+    public var currentInterval: TimeInterval { intervals[failureIndex] }
 
     public func isDue(at date: Date = Date()) -> Bool {
         date >= nextAttempt
     }
 
     public mutating func consumeIfDue(at date: Date = Date()) -> Bool {
-        guard isDue(at: date) else { return false }
-        nextAttempt = date.addingTimeInterval(currentInterval)
-        return true
+        step("consume", at: date)
     }
 
     public mutating func recordSuccess(at date: Date = Date()) {
-        failureIndex = 0
-        nextAttempt = date.addingTimeInterval(currentInterval)
+        step("success", at: date)
     }
 
-    /// Opens one immediate attempt when a previously usable dorm session is
-    /// observed offline. Subsequent attempts still go through the normal
-    /// failure backoff, so an outage cannot create a tight login loop.
     public mutating func allowImmediateAttempt(at date: Date = Date()) {
-        failureIndex = 0
-        nextAttempt = date
+        step("immediate", at: date)
     }
 
     public mutating func recordFailure(at date: Date = Date()) {
-        failureIndex = min(failureIndex + 1, intervals.count - 1)
-        nextAttempt = date.addingTimeInterval(currentInterval)
+        step("failure", at: date)
+    }
+
+    @discardableResult
+    private mutating func step(_ event: String, at date: Date) -> Bool {
+        do {
+            let state = try CampusRust.call("scheduler." + event, [
+                "intervals": intervals, "success_interval": intervals[0],
+                "advance_before_failure": true, "index": failureIndex, "interval": currentInterval,
+                "deadline": nextAttempt.timeIntervalSince1970, "now": date.timeIntervalSince1970,
+            ])
+            guard let index = state["index"] as? Int, intervals.indices.contains(index),
+                  let timestamp = state["deadline"] as? Double, let due = state["due"] as? Bool
+            else { throw CocoaError(.coderReadCorrupt) }
+            failureIndex = index
+            nextAttempt = Date(timeIntervalSince1970: timestamp)
+            return due
+        } catch {
+            Logger(subsystem: "SZUNetCore", category: "scheduler").error("Campus retry scheduler unavailable")
+            nextAttempt = .distantFuture
+            return false
+        }
     }
 }

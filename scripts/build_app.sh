@@ -19,6 +19,7 @@ if ! command -v swift >/dev/null 2>&1; then
   exit 1
 fi
 
+python3 scripts/prepare_macos_rust.py --check
 echo "正在编译原生 Swift macOS 应用…"
 ARCH_FLAGS=(--arch arm64 --arch x86_64)
 swift build --package-path "${PACKAGE_ROOT}" --configuration release \
@@ -40,8 +41,10 @@ if [[ ! -x "${SOURCE_CLI}" ]]; then
   echo "Swift 编译完成，但找不到 JSON CLI：${SOURCE_CLI}" >&2
   exit 1
 fi
-lipo "${SOURCE_EXECUTABLE}" -verify_arch arm64 x86_64
-lipo "${SOURCE_CLI}" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+  lipo "${SOURCE_EXECUTABLE}" -verify_arch "${arch}"
+  lipo "${SOURCE_CLI}" -verify_arch "${arch}"
+done
 
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources"
@@ -110,4 +113,4 @@ sign_szunet_code "${CODESIGN_IDENTITY}" \
 rm -f "${ENTITLEMENTS}"
 
 echo "打包完成：${APP_BUNDLE}"
-echo "实现：纯 Swift / AppKit 状态栏（arm64 + x86_64，不包含 Python 运行时）"
+echo "实现：Swift / AppKit 状态栏，进程内 Rust 核心（arm64 + x86_64）"

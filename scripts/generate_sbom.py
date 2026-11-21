@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,8 @@ def parse_requirements(path: Path) -> list[tuple[str, str]]:
         line = raw_line.split("#", 1)[0].strip()
         if not line or line.startswith("-r"):
             continue
+        if re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", line.removesuffix("\\").rstrip()):
+            continue
         requirement = line.split(maxsplit=1)[0]
         match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)", requirement)
         if not match:
@@ -70,6 +73,27 @@ def parse_swift_resolved(path: Path) -> list[tuple[str, str]]:
         if identity and version:
             packages.append((identity, version))
     return packages
+
+
+def cargo_packages(root: Path, target: str | None = None) -> list[tuple[str, str, str]]:
+    manifest = root / "rust" / "core" / "Cargo.toml"
+    executable = "cargo.exe" if os.name == "nt" else "cargo"
+    cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / executable)
+    command = [
+        cargo, "metadata", "--locked", "--offline", "--format-version", "1",
+        "--manifest-path", str(manifest),
+    ]
+    if target is not None:
+        command.extend(("--filter-platform", target))
+    result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise ValueError("Cargo dependency metadata is unavailable. Build the locked Rust core first.")
+    payload = json.loads(result.stdout)
+    return [
+        (package["name"], package["version"], (package.get("license") or "NOASSERTION").replace("/", " OR "))
+        for package in payload["packages"]
+        if package.get("source") is not None
+    ]
 
 
 def git_revision(root: Path) -> str:
@@ -95,34 +119,48 @@ def created_timestamp() -> str:
     return value.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def package_record(name: str, version: str, *, ecosystem: str) -> dict[str, object]:
+def package_record(
+    name: str, version: str, *, ecosystem: str, license_expression: str | None = None
+) -> dict[str, object]:
     normalized = normalized_name(name)
     spdx_id = "SPDXRef-Package-" + re.sub(r"[^A-Za-z0-9.-]", "-", normalized)
-    namespace = "pypi" if ecosystem == "pypi" else "github"
+    namespace = {"pypi": "pypi", "swift": "github", "cargo": "cargo"}[ecosystem]
+    purl_name = name if ecosystem == "cargo" else normalized
+    license_value = license_expression or LICENSES.get(normalized, "NOASSERTION")
+    if ecosystem == "cargo":
+        suffix = re.sub(r"[^A-Za-z0-9.-]", "-", f"{name}-{version}")
+        spdx_id = f"SPDXRef-Package-cargo-{suffix}"
     return {
         "SPDXID": spdx_id,
         "name": name,
         "versionInfo": version,
         "downloadLocation": "NOASSERTION",
         "filesAnalyzed": False,
-        "licenseConcluded": LICENSES.get(normalized, "NOASSERTION"),
-        "licenseDeclared": LICENSES.get(normalized, "NOASSERTION"),
+        "licenseConcluded": license_value,
+        "licenseDeclared": license_value,
         "externalRefs": [
             {
                 "referenceCategory": "PACKAGE-MANAGER",
                 "referenceType": "purl",
-                "referenceLocator": f"pkg:{namespace}/{normalized}@{version}",
+                "referenceLocator": f"pkg:{namespace}/{purl_name}@{version}",
             }
         ],
     }
 
 
-def generate(root: Path, platform: str) -> dict[str, object]:
+def generate(
+    root: Path, platform: str, *, windows_architecture: str = "x64"
+) -> dict[str, object]:
     dependencies: list[tuple[str, str, str]] = []
+    cargo_target = None
     if platform == "windows":
+        lock_name, cargo_target = {
+            "x64": ("requirements-windows.lock", "x86_64-pc-windows-msvc"),
+            "arm64": ("requirements-windows-arm64.lock", "aarch64-pc-windows-msvc"),
+        }[windows_architecture]
         dependencies.extend(
             (name, version, "pypi")
-            for name, version in parse_requirements(root / "requirements-windows.lock")
+            for name, version in parse_requirements(root / lock_name)
         )
     else:
         dependencies.extend(
@@ -131,7 +169,8 @@ def generate(root: Path, platform: str) -> dict[str, object]:
         )
     unique = sorted(set(dependencies), key=lambda item: (normalized_name(item[0]), item[1]))
     revision = git_revision(root)
-    namespace_seed = f"SZU-Campus-Network:{PROJECT_VERSION}:{platform}:{revision}"
+    variant = f"windows-{windows_architecture}" if platform == "windows" else platform
+    namespace_seed = f"SZU-Campus-Network:{PROJECT_VERSION}:{variant}:{revision}"
     namespace_hash = hashlib.sha256(namespace_seed.encode("utf-8")).hexdigest()
     document_id = "SPDXRef-DOCUMENT"
     root_id = "SPDXRef-Package-SZU-Campus-Network"
@@ -148,6 +187,10 @@ def generate(root: Path, platform: str) -> dict[str, object]:
         }
     ]
     packages.extend(package_record(name, version, ecosystem=kind) for name, version, kind in unique)
+    packages.extend(
+        package_record(name, version, ecosystem="cargo", license_expression=license_expression)
+        for name, version, license_expression in sorted(cargo_packages(root, cargo_target))
+    )
     relationships = [
         {"spdxElementId": document_id, "relationshipType": "DESCRIBES", "relatedSpdxElement": root_id}
     ]
@@ -159,7 +202,7 @@ def generate(root: Path, platform: str) -> dict[str, object]:
         "spdxVersion": "SPDX-2.3",
         "dataLicense": "CC0-1.0",
         "SPDXID": document_id,
-        "name": f"SZU-Campus-Network-{platform}-{PROJECT_VERSION}",
+        "name": f"SZU-Campus-Network-{variant}-{PROJECT_VERSION}",
         "documentNamespace": f"https://local.invalid/spdx/{namespace_hash}",
         "creationInfo": {"created": created_timestamp(), "creators": ["Tool: scripts/generate_sbom.py"]},
         "packages": packages,
@@ -169,7 +212,7 @@ def generate(root: Path, platform: str) -> dict[str, object]:
                 "annotationType": "OTHER",
                 "annotator": "Tool: scripts/generate_sbom.py",
                 "annotationDate": created_timestamp(),
-                "comment": f"platform={platform}; gitRevision={revision}",
+                "comment": f"platform={variant}; gitRevision={revision}",
             }
         ],
     }
@@ -178,11 +221,12 @@ def generate(root: Path, platform: str) -> dict[str, object]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("macos", "windows"), required=True)
+    parser.add_argument("--windows-architecture", choices=("x64", "arm64"), default="x64")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     try:
-        payload = generate(root, args.platform)
+        payload = generate(root, args.platform, windows_architecture=args.windows_architecture)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
     output = args.output.expanduser().resolve()

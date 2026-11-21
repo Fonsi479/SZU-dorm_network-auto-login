@@ -57,6 +57,7 @@ from src.szu_netlogin.portal_detect import (  # noqa: E402
     probe_gateway,
     probe_internet,
 )
+from src.szu_netlogin.rust_core import verify_abi  # noqa: E402
 from src.szu_netlogin.state import describe_pause_state, is_paused  # noqa: E402
 
 
@@ -112,29 +113,34 @@ class AutoLoginBackoff:
     def current_interval_seconds(self) -> int:
         return int(self._scheduled_interval_seconds)
 
+    def _step(self, event: str) -> bool:
+        from src.szu_netlogin.rust_core import call
+
+        state = call("scheduler." + event, {
+            "now": self._clock(),
+            "deadline": self._deadline,
+            "intervals": self._intervals,
+            "index": self._failure_index,
+            "interval": self._scheduled_interval_seconds,
+            "success_interval": self._success_interval_seconds,
+            "advance_before_failure": False,
+        })
+        self._deadline = state["deadline"]
+        self._failure_index = state["index"]
+        self._scheduled_interval_seconds = state["interval"]
+        return state["due"]
+
     def consume_if_due(self) -> bool:
-        now = self._clock()
-        if now < self._deadline:
-            return False
-        self._scheduled_interval_seconds = self._intervals[self._failure_index]
-        self._deadline = now + self._scheduled_interval_seconds
-        return True
+        return self._step("consume")
 
     def record_success(self) -> None:
-        self._failure_index = 0
-        self._scheduled_interval_seconds = self._success_interval_seconds
-        self._deadline = self._clock() + self._success_interval_seconds
+        self._step("success")
 
     def record_failure(self) -> None:
-        self._scheduled_interval_seconds = self._intervals[self._failure_index]
-        self._deadline = self._clock() + self._scheduled_interval_seconds
-        self._failure_index = min(self._failure_index + 1, len(self._intervals) - 1)
+        self._step("failure")
 
     def allow_immediate_attempt(self) -> None:
-        """Open one immediate attempt after the first verified offline transition."""
-        self._failure_index = 0
-        self._scheduled_interval_seconds = self._intervals[0]
-        self._deadline = min(self._deadline, self._clock())
+        self._step("immediate")
 
 
 class SzuDormWindowsApp:
@@ -1286,6 +1292,7 @@ def run_frozen_self_test() -> int:
         import keyring  # noqa: F401
         import requests  # noqa: F401
 
+        verify_abi()
         template = bundled_path("config.example.yaml").read_text(encoding="utf-8")
         config = _parse_yaml(template)
         config["user"]["username"] = "123456"

@@ -25,6 +25,9 @@ jobs:
       - name: Show Swift toolchain
         run: swift --version
 
+      - name: Test shared Rust core
+        run: cargo test --locked --manifest-path rust/core/Cargo.toml
+
       - name: Run Swift core checks
         run: bash scripts/run_swift_checks.sh
 

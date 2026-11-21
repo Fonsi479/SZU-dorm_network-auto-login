@@ -132,6 +132,27 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
         self.assertEqual((spy.calls, provider.login_calls), (1, 1))
 
+    def test_stale_dorm_recovery_blocks_confirmed_account_conflict(self):
+        class ConflictingDormProvider(StubProvider):
+            def session_status(self, context, probe, username):
+                return SessionResult(
+                    SessionState.ONLINE,
+                    account_match=False,
+                    account_conflict=True,
+                    exact_online_record_present=False,
+                    online_device_count=2,
+                    online_device_limit=3,
+                )
+
+        provider = ConflictingDormProvider("dorm")
+        spy = CredentialSpy()
+        result = CampusNetworkCoordinator([provider]).recover_stale_dorm_session(
+            self.context(), "synthetic", spy
+        )
+
+        self.assertEqual(result.error_code, "SESSION_UNKNOWN")
+        self.assertEqual((spy.calls, provider.login_calls), (0, 0))
+
     def test_stale_dorm_recovery_blocks_existing_exact_record_without_credentials(self):
         class ExistingDormProvider(StubProvider):
             def session_status(self, context, probe, username):
@@ -285,15 +306,12 @@ class CoordinatorTests(unittest.TestCase):
             account_match = None
             error_code = ""
 
-            def __init__(self):
-                self.reads = 0
-
             @property
             def state(self):
-                self.reads += 1
-                if self.reads == 2:
-                    reached_state_check.set()
-                    release_state_check.wait(timeout=2)
+                # The adapter collects the provider's session facts once,
+                # then the Rust gate runs before any credential can be read.
+                reached_state_check.set()
+                release_state_check.wait(timeout=2)
                 return SessionState.OFFLINE
 
         class RacingProvider(StubProvider):

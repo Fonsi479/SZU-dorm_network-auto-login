@@ -32,3 +32,5 @@ config.json
 config.yaml
 *.local.yaml
 *.private.yaml
+
+rust/core/target/

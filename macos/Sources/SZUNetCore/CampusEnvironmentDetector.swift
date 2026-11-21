@@ -96,7 +96,6 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 sourceIP: dormStatus.sourceIP,
                 dorm: dormVerified,
                 teaching: false,
-                category: dormVerified ? .dorm : .unknown,
                 errorCode: configuration.dorm.enabled ? nil : "PROVIDER_DISABLED"
             )
         }
@@ -107,7 +106,6 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 sourceIP: dormStatus.sourceIP,
                 dorm: dormVerified,
                 teaching: false,
-                category: dormVerified ? .dorm : .unknown,
                 errorCode: "ENV_PORTAL_IDENTITY_UNVERIFIED"
             )
         }
@@ -125,27 +123,11 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 teachingHTML = loaded
             }
         }
-        let category: CampusNetworkCategory
-        if dormVerified && teachingVerified { category = .ambiguous }
-        else if dormVerified { category = .dorm }
-        else if teachingVerified { category = .teaching }
-        else if configuration.dorm.enabled,
-                !dormStatus.gatewayReachable,
-                !teachingRoute.reachable { category = .nonCampus }
-        else { category = .unknown }
         let sourceIP = teachingVerified ? teachingRoute.sourceIP : dormStatus.sourceIP
-        return CampusDetection(
-            category: category,
-            context: CampusNetworkContext(
-                generation: generation,
-                portalURL: teachingVerified ? teachingURL : nil,
-                portalHTML: teachingHTML,
-                sourceIP: sourceIP,
-                sourceRouteBound: !sourceIP.isEmpty,
-                dormPortalIdentityVerified: dormVerified,
-                teachingPortalIdentityVerified: teachingVerified
-            ),
-            errorCode: category == .ambiguous ? "ENV_AMBIGUOUS" : nil
+        return detection(
+            generation: generation, sourceIP: sourceIP, dorm: dormVerified, teaching: teachingVerified,
+            probesOffCampus: configuration.dorm.enabled && !dormStatus.gatewayReachable && !teachingRoute.reachable,
+            portalURL: teachingVerified ? teachingURL : nil, portalHTML: teachingHTML, errorCode: nil
         )
     }
 
@@ -154,19 +136,27 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
         sourceIP: String,
         dorm: Bool,
         teaching: Bool,
-        category: CampusNetworkCategory,
+        probesOffCampus: Bool = false,
+        portalURL: URL? = nil,
+        portalHTML: String = "",
         errorCode: String?
     ) -> CampusDetection {
-        CampusDetection(
-            category: category,
-            context: CampusNetworkContext(
-                generation: generation,
-                sourceIP: sourceIP,
-                sourceRouteBound: !sourceIP.isEmpty,
-                dormPortalIdentityVerified: dorm,
-                teachingPortalIdentityVerified: teaching
-            ),
-            errorCode: errorCode
+        let context = CampusNetworkContext(
+            generation: generation, portalURL: portalURL, portalHTML: portalHTML,
+            sourceIP: sourceIP, sourceRouteBound: !sourceIP.isEmpty,
+            dormPortalIdentityVerified: dorm, teachingPortalIdentityVerified: teaching
         )
+        do {
+            let decision = try CampusRust.call("environment.classify", [
+                "dorm_verified": dorm, "teaching_verified": teaching, "probes_off_campus": probesOffCampus,
+            ])
+            guard let raw = decision["category"] as? String, let category = CampusNetworkCategory(rawValue: raw)
+            else { throw CampusRustError(code: "CORE_INVALID_RESPONSE") }
+            return CampusDetection(category: category, context: context,
+                                   errorCode: category == .ambiguous ? "ENV_AMBIGUOUS" : errorCode)
+        } catch {
+            return CampusDetection(category: .unknown, context: CampusNetworkContext(generation: generation),
+                                   errorCode: "INTERNAL_ERROR")
+        }
     }
 }

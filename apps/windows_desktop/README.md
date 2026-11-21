@@ -10,15 +10,17 @@
 
 冻结版在后台工作线程内执行控制动作并把输出送回 GUI，避免 `--windowed` 程序缺少标准输出，也避免单文件程序每次点击按钮都重新解压运行时。
 
-开发验证：
+源码测试需要先构建 Rust 动态库。构建 EXE 需要与目标架构一致的 Python，以及对应的 Visual Studio C++ 构建工具。
 
 ```powershell
+rustup target add x86_64-pc-windows-msvc
+cargo build --locked --release --manifest-path rust/core/Cargo.toml --target x86_64-pc-windows-msvc
 py -3 -m unittest tests.test_windows_desktop
 py -3 -m py_compile apps\windows_desktop\szu_windows_desktop.py
 py -3 scripts\build_windows_exe.py --version 2.0.0
 py -3 scripts\build_windows_package.py --version 2.0.0 --release-label beta.1 --architecture x64
 ```
 
-ARM64 构建改用 `requirements-windows-arm64.lock` 与 `--architecture arm64`。
+ARM64 构建使用 `aarch64-pc-windows-msvc`、`requirements-windows-arm64.lock` 和 `--architecture arm64`。GUI 和 JSON CLI 各自内置 `szu_core.dll`，两者的 `--self-test` 都会在离线模式检查核心接口版本。
 
 Teaching 默认关闭且注销禁用，等待真实校园环境验收。公开 Beta 未执行 Authenticode、Defender/SmartScreen 声誉验收；下载后必须核对同一 Release 中的 `.sha256` 文件。

@@ -44,8 +44,11 @@ elif [[ "${CREDENTIAL_MODE}" != "local" ]]; then
 fi
 
 VERSION_OUTPUT="$("${EXECUTABLE}" --version)"
-[[ "${VERSION_OUTPUT}" == *"native Swift"* ]] || { echo "可执行文件不是预期的 Swift 版本。" >&2; exit 1; }
-UI_SMOKE_OUTPUT="$("${EXECUTABLE}" --ui-smoke-test)"
+[[ "${VERSION_OUTPUT}" == *"native Swift + Rust"* ]] || { echo "可执行文件不是预期的 Swift 与 Rust 版本。" >&2; exit 1; }
+VERIFY_DIRECTORY="$(mktemp -d)"
+trap 'rm -rf "${VERIFY_DIRECTORY}"' EXIT
+UI_SMOKE_OUTPUT="$(cd "${VERIFY_DIRECTORY}" && env -u SZU_NETLOGIN_HOME \
+  CFFIXED_USER_HOME="${VERIFY_DIRECTORY}" "${EXECUTABLE}" --ui-smoke-test)"
 [[ "${UI_SMOKE_OUTPUT}" == *"初始化：正常"* ]] || { echo "状态栏 UI 初始化检查失败。" >&2; exit 1; }
 CLI_SELF_TEST_OUTPUT="$("${CLI_EXECUTABLE}" --self-test)"
 [[ "${CLI_SELF_TEST_OUTPUT}" == *'"schemaVersion":1'* ]] \
@@ -63,6 +66,10 @@ if otool -L "${CLI_EXECUTABLE}" | grep -Eiq 'python|libpython'; then
   echo "JSON CLI 仍链接了 Python 运行时。" >&2
   exit 1
 fi
+if otool -L "${EXECUTABLE}" "${CLI_EXECUTABLE}" | grep -iq 'libszu_core'; then
+  echo "Rust 核心未静态链接。" >&2
+  exit 1
+fi
 for framework in AppKit Security ServiceManagement SwiftUI; do
   if ! otool -L "${EXECUTABLE}" | grep -q "/${framework}.framework/"; then
     echo "原生可执行文件未链接必要框架：${framework}" >&2
@@ -75,8 +82,10 @@ if find "${APP_BUNDLE}/Contents" -iname '*python*' -print -quit | grep -q .; the
 fi
 
 codesign --verify --deep --strict "${APP_BUNDLE}"
-lipo "${EXECUTABLE}" -verify_arch arm64 x86_64
-lipo "${CLI_EXECUTABLE}" -verify_arch arm64 x86_64
+for arch in arm64 x86_64; do
+  lipo "${EXECUTABLE}" -verify_arch "${arch}"
+  lipo "${CLI_EXECUTABLE}" -verify_arch "${arch}"
+done
 [[ "$(lipo -archs "${EXECUTABLE}")" == "$(lipo -archs "${CLI_EXECUTABLE}")" ]] \
   || { echo "App 与 JSON CLI 架构不一致。" >&2; exit 1; }
 bash "${PROJECT_ROOT}/scripts/run_swift_checks.sh"

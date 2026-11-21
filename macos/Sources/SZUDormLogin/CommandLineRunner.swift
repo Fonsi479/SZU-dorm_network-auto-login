@@ -9,7 +9,7 @@ enum CommandLineRunner {
 
     static func run(_ command: String) -> Never {
         if command == "--version" {
-            print("SZU Dorm Login \(version) (\(build)) · native Swift")
+            print("SZU Dorm Login \(version) (\(build)) · native Swift + Rust")
             exit(EXIT_SUCCESS)
         }
 
@@ -104,9 +104,10 @@ enum CommandLineRunner {
 
     private static func selfTest(coordinator: LoginCoordinator) -> Int32 {
         do {
+            try CampusRust.checkABI()
             let result = try coordinator.configurationStore.load()
             _ = try result.configuration.validatedForLogin()
-            print("Swift 核心：正常")
+            print("Rust 核心：正常")
             print("配置解析：正常")
             print("Python 依赖：不需要")
             print("配置文件：\(coordinator.configurationStore.paths.configurationFile.path)")

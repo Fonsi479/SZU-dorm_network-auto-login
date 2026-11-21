@@ -45,99 +45,42 @@ public final class DrCOMClient {
         let sourceIP = knownSourceIP.isEmpty
             ? resolveSourceIP(for: loginURL, timeout: timeout)
             : knownSourceIP
-        if sourceIP.isEmpty { logger.warning("宿舍区 Dr.COM 登录未能确定源 IP。") }
-
+        guard !sourceIP.isEmpty else {
+            return LoginResult(status: .failed, reason: "source_ip_unverified")
+        }
+        let query = buildLoginParameters(username: username, password: password, sourceIP: sourceIP)
+        guard !query.isEmpty else { return LoginResult(status: .failed, reason: "internal_error") }
+        var arguments: [String: Any] = ["recover_ambiguous": true]
         do {
             let response = try await transport.get(
-                loginURL,
-                query: buildLoginParameters(
-                    username: username,
-                    password: password,
-                    sourceIP: sourceIP
-                ),
-                headers: endpoints.headers(refererURL: loginURL),
-                timeout: timeout,
-                sourceIP: sourceIP.isEmpty ? nil : sourceIP
+                loginURL, query: query, headers: endpoints.headers(refererURL: loginURL),
+                timeout: timeout, sourceIP: sourceIP
             )
-            logger.info("宿舍区 Dr.COM 登录 HTTP 状态码=\(response.statusCode)")
-            if response.statusCode >= 500 {
-                return await recoverAmbiguousLogin(
-                    fallback: LoginResult(
-                        status: .unknown,
-                        reason: "server_response_uncertain",
-                        httpStatus: response.statusCode,
-                        sourceIP: sourceIP
-                    ),
-                    username: username,
-                    sourceIP: sourceIP
-                )
-            }
-            guard (200..<300).contains(response.statusCode) else {
-                return LoginResult(
-                    status: .failed,
-                    reason: "portal_interface_changed",
-                    httpStatus: response.statusCode,
-                    sourceIP: sourceIP
-                )
-            }
-
-            let parsed = PortalCodec.parseJSONP(response.bodyText)
-            switch PortalResponseClassifier.success(parsed) {
-            case .some(true):
-                let verified = await PortalSessionReader(
-                    configuration: configuration,
-                    transport: transport,
-                    logger: logger
-                ).verifyLogin(username: username, sourceIP: sourceIP)
-                if verified == true {
-                    return LoginResult(
-                        status: .success,
-                        reason: "session_verified",
-                        httpStatus: response.statusCode,
-                        sourceIP: sourceIP
-                    )
-                }
-                return LoginResult(
-                    status: .unknown,
-                    reason: verified == false ? "login_not_confirmed" : "session_verification_unavailable",
-                    httpStatus: response.statusCode,
-                    sourceIP: sourceIP
-                )
-            case .some(false):
-                let reason = PortalResponseClassifier.containsPasswordError(
-                    PortalResponseClassifier.responseText(parsed)
-                ) ? "password_error" : "server_failed"
-                return LoginResult(
-                    status: .failed,
-                    reason: reason,
-                    httpStatus: response.statusCode,
-                    sourceIP: sourceIP
-                )
-            case .none:
-                return await recoverAmbiguousLogin(
-                    fallback: LoginResult(
-                        status: .unknown,
-                        reason: "portal_interface_changed",
-                        httpStatus: response.statusCode,
-                        sourceIP: sourceIP
-                    ),
-                    username: username,
-                    sourceIP: sourceIP
-                )
-            }
+            arguments["http_status"] = response.statusCode
+            arguments["text"] = response.bodyText
         } catch is CancellationError {
-            return LoginResult(status: .failed, reason: "request_cancelled", sourceIP: sourceIP)
+            arguments["transport_error"] = "request_cancelled"
         } catch {
-            logger.error("宿舍区 Dr.COM 登录请求异常：\(Self.safeError(error))", password: password)
+            logger.error("宿舍区 Dr.COM 登录请求失败")
             let detail = error.localizedDescription.lowercased()
-            let reason = detail.contains("timeout") || detail.contains("connect")
+            arguments["transport_error"] = detail.contains("timeout") || detail.contains("connect")
                 ? "gateway_unreachable" : "request_exception"
-            return await recoverAmbiguousLogin(
-                fallback: LoginResult(status: .failed, reason: reason, sourceIP: sourceIP),
-                username: username,
-                sourceIP: sourceIP
-            )
         }
+
+        var step = DormRust.call("login_step", arguments)
+        if step["verify"] as? Bool == true {
+            let confirmed = await PortalSessionReader(
+                configuration: configuration, transport: transport, logger: logger
+            ).verifyLogin(username: username, sourceIP: sourceIP)
+            if let confirmed { arguments["verification"] = confirmed } else { arguments["verification"] = NSNull() }
+            step = DormRust.call("login_step", arguments)
+        }
+        return LoginResult(
+            status: PortalResultStatus(rawValue: step["status"] as? String ?? "") ?? .failed,
+            reason: step["reason"] as? String ?? "internal_error",
+            httpStatus: arguments["http_status"] as? Int ?? 0,
+            sourceIP: sourceIP
+        )
     }
 
     public func logout(
@@ -181,62 +124,24 @@ public final class DrCOMClient {
             logger: logger
         ).sessionFact(username: username, sourceIP: sourceIP)
 
-        let expectedAccount = PortalAccountNormalizer.normalize(
-            username,
-            prefix: configuration.auth.accountPrefix
-        )
-        let observedAccount = PortalAccountNormalizer.normalize(
-            fact.account,
-            prefix: configuration.auth.accountPrefix
-        )
-        let accountIdentityMatches: Bool? = if expectedAccount.isEmpty || observedAccount.isEmpty {
-            nil
-        } else {
-            expectedAccount == observedAccount
-        }
-        let accountMatch: AccountMatch = switch accountIdentityMatches {
-        case .none: .unknown
+        let result = DormRust.call("session_result", fact.arguments(
+            username: username, sourceIP: sourceIP, accountPrefix: configuration.auth.accountPrefix
+        ))
+        let accountMatch: AccountMatch = switch result["account_match"] as? Bool {
         case .some(true): .matches
         case .some(false): .differs
+        case .none: .unknown
         }
-        let exactSession = fact.matches(
-            username: username,
-            sourceIP: sourceIP,
-            accountPrefix: configuration.auth.accountPrefix
-        )
-
-        // An offline result without a trustworthy online-list count must not
-        // proceed to credential access.  Keep a definitive online result when
-        // chkstatus/exact identity proved this Mac online; the coordinator will
-        // still avoid any login in that case.
-        let state: ProviderSessionState
-        let errorCode: String?
-        switch fact.state {
-        case .online:
-            state = exactSession ? .online : .unknown
-            errorCode = state == .unknown ? "SESSION_UNKNOWN" : nil
-        case .offline:
-            if fact.onlineDeviceCount == nil {
-                state = .unknown
-                errorCode = "SESSION_UNKNOWN"
-            } else {
-                state = .offline
-                errorCode = nil
-            }
-        case .unknown:
-            state = .unknown
-            errorCode = "SESSION_UNKNOWN"
-        }
-
+        let code = result["error_code"] as? String ?? "INTERNAL_ERROR"
         return ProviderSessionResult(
-            state: state,
+            state: ProviderSessionState(rawValue: result["state"] as? String ?? "") ?? .unknown,
             accountMatch: accountMatch,
-            exactOnlineRecordPresent: fact.exactOnlineRecordPresent,
-            clientIP: fact.ip.isEmpty ? IPv4CIDR.normalized(sourceIP) : fact.ip,
-            product: fact.account,
-            onlineDeviceCount: fact.onlineDeviceCount,
-            onlineDeviceLimit: fact.onlineDeviceLimit,
-            errorCode: errorCode
+            exactOnlineRecordPresent: result["exact_online_record_present"] as? Bool,
+            clientIP: result["client_ip"] as? String ?? "",
+            product: result["product"] as? String ?? "",
+            onlineDeviceCount: result["online_device_count"] as? Int,
+            onlineDeviceLimit: result["online_device_limit"] as? Int,
+            errorCode: code.isEmpty ? nil : code
         )
     }
 
@@ -246,27 +151,4 @@ public final class DrCOMClient {
         return (try? SocketHTTPClient.sourceAddress(host: host, port: port, timeout: timeout)) ?? ""
     }
 
-    private func recoverAmbiguousLogin(
-        fallback: LoginResult,
-        username: String,
-        sourceIP: String
-    ) async -> LoginResult {
-        guard !sourceIP.isEmpty, !Task.isCancelled else { return fallback }
-        let verified = await PortalSessionReader(
-            configuration: configuration,
-            transport: transport,
-            logger: logger
-        ).verifyLogin(username: username, sourceIP: sourceIP)
-        guard verified == true else { return fallback }
-        return LoginResult(
-            status: .success,
-            reason: "session_verified",
-            httpStatus: fallback.httpStatus,
-            sourceIP: sourceIP
-        )
-    }
-
-    private static func safeError(_ error: Error) -> String {
-        String(error.localizedDescription.replacingOccurrences(of: "\n", with: " ").prefix(160))
-    }
 }

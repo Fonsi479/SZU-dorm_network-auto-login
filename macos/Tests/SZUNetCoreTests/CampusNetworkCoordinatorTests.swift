@@ -331,10 +331,16 @@ struct CampusNetworkCoordinatorTests {
     }
 
     @Test("generation change cancels prior work, blocks stale completion, and global mutex rejects overlap")
-    func generationCancellationAndMutex() async {
+    func generationCancellationAndMutex() async throws {
         let provider = CoordinatorStubProvider(.dorm, holdSession: true)
         let broker = CoordinatorCredentialBroker()
-        let coordinator = CampusNetworkCoordinator(providers: [provider], credentialBroker: broker)
+        let lockURL = testOperationLockURL()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider],
+            credentialBroker: broker,
+            authenticationLockURL: lockURL,
+            operationWaitTimeout: .zero
+        )
         let first = Task {
             await coordinator.login(context: context(dorm: true), username: "synthetic")
         }
@@ -352,13 +358,20 @@ struct CampusNetworkCoordinatorTests {
         #expect(await broker.readCount == 0)
         #expect(await provider.loginCount == 0)
         #expect(await provider.cancelledGenerations == [0])
+        try FileManager.default.removeItem(at: lockURL)
     }
 
     @Test("held login prevents concurrent logout globally")
-    func loginLogoutMutualExclusion() async {
+    func loginLogoutMutualExclusion() async throws {
         let provider = CoordinatorStubProvider(.dorm, holdSession: true)
         let broker = CoordinatorCredentialBroker()
-        let coordinator = CampusNetworkCoordinator(providers: [provider], credentialBroker: broker)
+        let lockURL = testOperationLockURL()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider],
+            credentialBroker: broker,
+            authenticationLockURL: lockURL,
+            operationWaitTimeout: .zero
+        )
         let login = Task {
             await coordinator.login(context: context(dorm: true), username: "synthetic")
         }
@@ -374,6 +387,43 @@ struct CampusNetworkCoordinatorTests {
 
         await coordinator.networkChanged(to: 1)
         _ = await login.value
+        try FileManager.default.removeItem(at: lockURL)
+    }
+
+    @Test("an overlapping status refresh and login serialize instead of rejecting each other")
+    func overlappingStatusAndLoginSerialize() async throws {
+        let provider = CoordinatorStubProvider(.dorm, holdSession: true)
+        let broker = CoordinatorCredentialBroker()
+        let lockURL = testOperationLockURL()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider], credentialBroker: broker, authenticationLockURL: lockURL
+        )
+        let login = Task {
+            await coordinator.login(context: context(dorm: true), username: "synthetic")
+        }
+        await provider.waitUntilSessionStarted()
+
+        let status = Task {
+            await coordinator.status(
+                context: context(dorm: true),
+                usernames: [.dorm: "synthetic"]
+            )
+        }
+        // Let the status caller reach the operation slot while the login still
+        // owns it, then let the login finish.
+        try await Task.sleep(for: .milliseconds(150))
+        await provider.releaseHeldSession()
+
+        let loginResult = await login.value
+        let statusResult = await status.value
+
+        #expect(loginResult.outcome == .succeeded)
+        #expect(loginResult.errorCode == nil)
+        #expect(statusResult.errorCode != "OPERATION_IN_PROGRESS")
+        #expect(statusResult.providerID == .dorm)
+        #expect(statusResult.session?.state == .offline)
+        #expect(await provider.loginCount == 1)
+        try FileManager.default.removeItem(at: lockURL)
     }
 
     @Test("provider backoff is independent, follows 2/5/10/15 minutes, and clamps jitter to 15 percent")
@@ -446,6 +496,10 @@ struct CampusNetworkCoordinatorTests {
         #expect(await provider.loginCount == 1)
     }
 
+    private func testOperationLockURL() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("szu-coordinator-\(UUID()).lock")
+    }
+
     private func runSingle(
         providerID: CampusProviderID,
         settings: CampusCoordinatorSettings,
@@ -503,7 +557,7 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
     nonisolated let providerID: CampusProviderID
     private let session: ProviderSessionState
     private let loginResult: ProviderAuthResult
-    private let holdSession: Bool
+    private var holdSession: Bool
     private let onlineDeviceCount: Int?
     private let onlineDeviceLimit: Int?
     private var sessionStarted = false
@@ -598,6 +652,14 @@ private actor CoordinatorStubProvider: NetworkAuthProvider {
 
     func cancelPendingOperations(generation: UInt64) async {
         cancelledGenerations.append(generation)
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+
+    /// Releases the one held `sessionStatus` call so the coordinator operation
+    /// that owns the operation slot can finish.  Later calls no longer hold.
+    func releaseHeldSession() {
+        holdSession = false
         releaseWaiter?.resume()
         releaseWaiter = nil
     }

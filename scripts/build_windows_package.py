@@ -167,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         ("PRIVACY.md", "PRIVACY.txt"),
         ("CHANGELOG.md", "CHANGELOG.txt"),
         ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.txt"),
+        ("rust/core/THIRD_PARTY_LICENSES.txt", "RUST-THIRD-PARTY-LICENSES.txt"),
     ):
         shutil.copy2(root / source, package_root / destination)
     write_utf8_lf(
@@ -190,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             str(root / "scripts" / "generate_sbom.py"),
             "--platform",
             "windows",
+            "--windows-architecture",
+            args.architecture,
             "--output",
             str(sbom),
         ],

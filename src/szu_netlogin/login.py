@@ -12,6 +12,7 @@ from .logger import LOG_FILE, get_logger
 from .password_store import describe_password_source, get_password
 from .platform_paths import get_user_log_dir
 from .portal_detect import classify_network_environment, probe_gateway
+from .rust_core import call as core_call
 from .state import is_paused
 
 try:
@@ -113,25 +114,19 @@ def main() -> int:
 
         client = DormDrcomClient(config)
         session = client.session_fact(username, network_status.source_ip)
-        if session.matches(username, network_status.source_ip):
-            print("校园网门户已确认登录，不需要重复登录。")
-            logger.info("门户会话已在线，登录退出")
-            return 0
-        online_device_count = getattr(session, "online_device_count", None)
-        if not isinstance(online_device_count, int) or isinstance(online_device_count, bool):
-            print("账号在线设备数无法确认，本轮不读取账号密码。")
-            logger.warning("登录停止本轮：online device count unknown")
-            return 0
-        if online_device_count >= DORM_ONLINE_DEVICE_LIMIT:
-            print(
-                f"账号已有 {online_device_count}/{DORM_ONLINE_DEVICE_LIMIT} 台设备在线，"
-                "为避免挤下其他设备，本轮不读取账号密码。"
-            )
-            logger.warning("登录停止本轮：AUTH_DEVICE_LIMIT")
-            return 0
-        if session.state != "offline":
-            print("校园网门户状态或身份无法确认，本轮不读取账号密码。")
-            logger.warning("登录停止本轮：portal session not confirmed offline")
+        count = session.online_device_count
+        facts = {
+            "state": session.state, "online_device_limit": DORM_ONLINE_DEVICE_LIMIT,
+            "online_device_count": count if type(count) is int and count >= 0 else None,
+        }
+        if session.state == "online":
+            facts["account_match"] = session.matches(username, network_status.source_ip)
+        decision = core_call("coordinator.legacy_session", {"operation": "login", "session": facts})
+        if decision["action"] != "credential":
+            reason = decision.get("error_code", "SESSION_UNKNOWN")
+            label = "校园网门户已确认登录，无需重复登录" if reason == "SESSION_ONLINE" else login_failure_reason_label(reason)
+            print(f"本次登录已跳过：{label}。")
+            logger.info("登录停止本轮：%s", reason)
             return 0
 
         print("门户已确认离线，准备尝试宿舍区 Dr.COM 登录。")

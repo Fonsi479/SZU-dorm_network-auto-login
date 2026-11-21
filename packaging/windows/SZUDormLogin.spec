@@ -15,7 +15,7 @@ datas = [
 a = Analysis(
     [str(ROOT / "apps" / "windows_desktop" / "szu_windows_desktop.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=[(str(ASSET_DIR / "szu_core.dll"), ".")],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

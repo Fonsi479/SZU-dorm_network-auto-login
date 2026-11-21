@@ -311,12 +311,36 @@ class PortalSessionTests(unittest.TestCase):
             patch.object(client, "_fetch_portal_status", return_value=PortalStatusResult()),
             patch.object(
                 client,
-                "_fetch_online_list",
-                return_value=PortalOnlineListResult(readable=True),
+                "session",
+                get=Mock(return_value=_Response('dr9999({"list":[]});')),
             ),
         ):
             fact = client.session_fact("481505", "172.24.182.13")
         self.assertEqual(fact.state, "offline")
+        self.assertIs(fact.exact_online_record_present, False)
+        self.assertEqual(fact.online_device_count, 0)
+
+    def test_provider_distinguishes_account_conflict_from_unverified_session(self) -> None:
+        provider = DormDrcomProvider(_test_config())
+        context = NetworkContext(
+            generation=0, source_ip="172.24.182.13",
+            source_route_bound=True, portal_identity_verified=True,
+        )
+        probe = provider.probe_environment(context)
+        with patch.object(
+            provider.client, "session_fact",
+            return_value=PortalSessionFact(state="online", account="other", ip=context.source_ip),
+        ):
+            conflict = provider.session_status(context, probe, "student")
+        with patch.object(
+            provider.client, "session_fact",
+            return_value=PortalSessionFact(state="online", account="student", ip="172.24.182.14"),
+        ):
+            wrong_ip = provider.session_status(context, probe, "student")
+        self.assertIs(conflict.account_match, False)
+        self.assertTrue(conflict.account_conflict)
+        self.assertIs(wrong_ip.account_match, False)
+        self.assertFalse(wrong_ip.account_conflict)
 
     def test_online_record_selection_never_falls_back_to_other_device(self) -> None:
         parsed = {

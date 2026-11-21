@@ -5,6 +5,13 @@ import SZUNetCore
 enum UISmokeTestRunner {
     @MainActor
     static func run() -> Never {
+        do {
+            try CampusRust.checkABI()
+        } catch {
+            fputs("状态栏 UI 检查无法启动：\(error.localizedDescription)\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         let model = AppModel(logger: AppLogger())

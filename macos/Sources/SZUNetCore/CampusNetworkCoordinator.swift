@@ -56,18 +56,20 @@ public actor CampusNetworkCoordinator {
     public private(set) var generation: UInt64
     public private(set) var settings: CampusCoordinatorSettings
 
+    private enum Operation: String {
+        case login, force, recover, logout, status
+    }
+
     private let providers: [any NetworkAuthProvider]
     private let credentialBroker: any CampusCredentialBroker
     private let clock: @Sendable () -> Date
     private let jitterFraction: @Sendable () -> Double
     private let operationLock: AuthenticationOperationLock
+    private let operationWaitTimeout: Duration
     private var activeTask: Task<ProviderAuthResult, Never>?
-    private var activeLease: AuthenticationOperationLease?
-    private var activeID: UUID?
-    private var statusInProgress = false
-    private var failureCounts: [CampusProviderID: Int] = [:]
-    private var backoffUntil: [CampusProviderID: Date] = [:]
-    private var fatalErrors: [CampusProviderID: String] = [:]
+    private var operationBusy = false
+    private var operationQueue: [UUID] = []
+    private var machine: [String: Any]?
 
     public init(
         providers: [any NetworkAuthProvider],
@@ -76,7 +78,8 @@ public actor CampusNetworkCoordinator {
         settings: CampusCoordinatorSettings = .init(),
         clock: @escaping @Sendable () -> Date = { Date() },
         jitterFraction: @escaping @Sendable () -> Double = { 0 },
-        authenticationLockURL: URL = AppPaths.standard.authenticationLockFile
+        authenticationLockURL: URL = AppPaths.standard.authenticationLockFile,
+        operationWaitTimeout: Duration = CampusNetworkCoordinator.defaultOperationWaitTimeout
     ) {
         self.providers = providers
         self.credentialBroker = credentialBroker
@@ -85,6 +88,40 @@ public actor CampusNetworkCoordinator {
         self.clock = clock
         self.jitterFraction = jitterFraction
         operationLock = AuthenticationOperationLock(url: authenticationLockURL)
+        self.operationWaitTimeout = operationWaitTimeout
+    }
+
+    public static let defaultOperationWaitTimeout = Duration.seconds(12)
+
+    private var statusWaitTimeout: Duration { min(operationWaitTimeout, .seconds(5)) }
+
+    private static let operationPollInterval = Duration.milliseconds(40)
+
+    /// Serialize callers in arrival order and hold the cross-process lease for
+    /// the duration of the operation. A zero timeout permits one immediate try.
+    private func acquireOperationSlot(timeout: Duration) async throws -> AuthenticationOperationLease? {
+        let ticket = UUID()
+        operationQueue.append(ticket)
+        defer { operationQueue.removeAll { $0 == ticket } }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        repeat {
+            try Task.checkCancellation()
+            if !operationBusy, operationQueue.first == ticket,
+               let lease = try operationLock.tryAcquire() {
+                operationBusy = true
+                return lease
+            }
+            let now = clock.now
+            guard now < deadline else { return nil }
+            try await clock.sleep(until: min(deadline, now.advanced(by: Self.operationPollInterval)))
+        } while clock.now < deadline
+        return nil
+    }
+
+    private func releaseOperationSlot(_ lease: AuthenticationOperationLease) {
+        lease.release()
+        operationBusy = false
     }
 
     public func updateSettings(_ settings: CampusCoordinatorSettings) {
@@ -94,11 +131,15 @@ public actor CampusNetworkCoordinator {
     public func networkChanged(to newGeneration: UInt64) async {
         guard newGeneration != generation else { return }
         let oldGeneration = generation
-        generation = newGeneration
         activeTask?.cancel()
-        failureCounts.removeAll()
-        backoffUntil.removeAll()
-        state = .cancelled
+        do {
+            _ = try send("network_changed", ["generation": newGeneration])
+        } catch {
+            // The old machine remains intact. Its generation gate prevents
+            // authentication until the bridge successfully synchronizes again.
+            state = .cancelled
+        }
+        generation = newGeneration
         for provider in providers {
             await provider.cancelPendingOperations(generation: oldGeneration)
         }
@@ -111,130 +152,31 @@ public actor CampusNetworkCoordinator {
         automatic: Bool = false,
         credentialAuthorization: (@Sendable () async -> Bool)? = nil
     ) async -> ProviderAuthResult {
-        return await executeLogin(
-            context: context,
-            username: username,
-            requestedProvider: requestedProvider,
-            automatic: automatic,
-            allowDeviceReplacement: false,
-            allowMissingExactDormSession: false,
-            credentialAuthorization: credentialAuthorization
+        await execute(
+            .login, context: context, username: username, requested: requestedProvider,
+            automatic: automatic, credentialAuthorization: credentialAuthorization
         )
     }
 
-    /// Re-evaluates a Dorm session after a source-bound, proxy-free external
-    /// probe failed. This path may treat an authoritative missing exact online
-    /// record as recoverable, but it never replaces another device.
+    /// The caller invokes recovery after a source-bound direct egress failure.
     public func recoverStaleDormSession(
         context: CampusNetworkContext,
         username: String,
         credentialAuthorization: (@Sendable () async -> Bool)? = nil
     ) async -> ProviderAuthResult {
-        await executeLogin(
-            context: context,
-            username: username,
-            requestedProvider: .dorm,
-            automatic: true,
-            allowDeviceReplacement: false,
-            allowMissingExactDormSession: true,
-            credentialAuthorization: credentialAuthorization
+        await execute(
+            .recover, context: context, username: username, requested: .dorm,
+            automatic: true, credentialAuthorization: credentialAuthorization
         )
     }
 
-    /// Performs an explicitly confirmed Dorm session replacement.  This path
-    /// is intentionally separate from `login` so automatic callers cannot
-    /// accidentally opt into evicting another device.
+    /// The caller invokes replacement after the user explicitly confirms it.
     public func forceLogin(
         context: CampusNetworkContext,
         username: String,
         requestedProvider: CampusProviderID? = nil
     ) async -> ProviderAuthResult {
-        guard requestedProvider == nil || requestedProvider == .dorm else {
-            return .blocked(
-                requestedProvider ?? .dorm,
-                "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED"
-            )
-        }
-        return await executeLogin(
-            context: context,
-            username: username,
-            requestedProvider: requestedProvider,
-            automatic: false,
-            allowDeviceReplacement: true,
-            allowMissingExactDormSession: false,
-            credentialAuthorization: nil
-        )
-    }
-
-    private func executeLogin(
-        context: CampusNetworkContext,
-        username: String,
-        requestedProvider: CampusProviderID?,
-        automatic: Bool,
-        allowDeviceReplacement: Bool,
-        allowMissingExactDormSession: Bool,
-        credentialAuthorization: (@Sendable () async -> Bool)?
-    ) async -> ProviderAuthResult {
-        guard context.generation == generation else {
-            return .blocked(requestedProvider ?? .dorm, "ENV_NETWORK_CHANGED")
-        }
-        guard activeTask == nil, !statusInProgress else {
-            return .blocked(requestedProvider ?? .dorm, "OPERATION_IN_PROGRESS")
-        }
-        let lease: AuthenticationOperationLease
-        do {
-            guard let acquired = try operationLock.tryAcquire() else {
-                return .blocked(requestedProvider ?? .dorm, "OPERATION_IN_PROGRESS")
-            }
-            lease = acquired
-        } catch {
-            return .blocked(requestedProvider ?? .dorm, "OPERATION_IN_PROGRESS")
-        }
-        if automatic, !settings.automaticEnabled {
-            return .blocked(requestedProvider ?? .dorm, "PROVIDER_DISABLED")
-        }
-        state = .probing(generation)
-        let operationID = UUID()
-        let currentSettings = settings
-        let fatalSnapshot = fatalErrors
-        let backoffSnapshot = backoffUntil
-        let now = clock()
-        let task = Task { [providers, credentialBroker] in
-            await Self.performLogin(
-                providers: providers,
-                broker: credentialBroker,
-                context: context,
-                username: username,
-                requestedProvider: requestedProvider,
-                settings: currentSettings,
-                fatalErrors: fatalSnapshot,
-                backoffUntil: backoffSnapshot,
-                now: now,
-                allowDeviceReplacement: allowDeviceReplacement,
-                allowMissingExactDormSession: allowMissingExactDormSession,
-                credentialAuthorization: credentialAuthorization
-            )
-        }
-        activeTask = task
-        activeLease = lease
-        activeID = operationID
-        let result = await task.value
-        if activeID == operationID {
-            activeTask = nil
-            activeID = nil
-            activeLease?.release()
-            activeLease = nil
-        }
-        guard context.generation == generation, !Task.isCancelled else {
-            state = .cancelled
-            return ProviderAuthResult(
-                outcome: .cancelled,
-                providerID: result.providerID,
-                errorCode: "ENV_NETWORK_CHANGED"
-            )
-        }
-        apply(result)
-        return result
+        await execute(.force, context: context, username: username, requested: requestedProvider)
     }
 
     public func logout(
@@ -242,319 +184,379 @@ public actor CampusNetworkCoordinator {
         username: String,
         providerID: CampusProviderID
     ) async -> ProviderAuthResult {
-        guard context.generation == generation else {
-            return .blocked(providerID, "ENV_NETWORK_CHANGED")
+        await execute(.logout, context: context, username: username, requested: providerID)
+    }
+
+    private func execute(
+        _ operation: Operation,
+        context: CampusNetworkContext,
+        username: String,
+        requested: CampusProviderID?,
+        automatic: Bool = false,
+        credentialAuthorization: (@Sendable () async -> Bool)? = nil
+    ) async -> ProviderAuthResult {
+        let fallback = requested ?? .dorm
+        do {
+            let preliminary = try transition(
+                "preflight", operation, context, requested: requested, automatic: automatic
+            )
+            if preliminary["action"] as? String == "blocked" {
+                return blocked(preliminary, fallback: fallback)
+            }
+        } catch {
+            return .blocked(fallback, Self.errorCode(error))
         }
-        guard settings.isEnabled(providerID),
-              let provider = providers.first(where: { $0.providerID == providerID }) else {
-            return .blocked(providerID, "PROVIDER_DISABLED")
-        }
-        guard activeTask == nil, !statusInProgress else {
-            return .blocked(providerID, "OPERATION_IN_PROGRESS")
-        }
+
         let lease: AuthenticationOperationLease
         do {
-            guard let acquired = try operationLock.tryAcquire() else {
-                return .blocked(providerID, "OPERATION_IN_PROGRESS")
+            guard let acquired = try await acquireOperationSlot(timeout: operationWaitTimeout) else {
+                return .blocked(fallback, "OPERATION_IN_PROGRESS")
             }
             lease = acquired
         } catch {
-            return .blocked(providerID, "OPERATION_IN_PROGRESS")
+            return .blocked(fallback, Self.errorCode(error))
         }
-        let operationID = UUID()
+        defer { releaseOperationSlot(lease) }
         let task = Task {
-            let probe = await provider.probeEnvironment(context)
-            guard !Task.isCancelled else { return Self.cancelled(providerID) }
-            guard probe.isVerified else {
-                return .blocked(providerID, probe.errorCode ?? "ENV_AMBIGUOUS")
-            }
-            return await provider.logout(context, probe: probe, username: username)
+            await perform(
+                operation, context: context, username: username, requested: requested,
+                automatic: automatic, credentialAuthorization: credentialAuthorization
+            )
         }
         activeTask = task
-        activeLease = lease
-        activeID = operationID
-        let result = await task.value
-        if activeID == operationID {
-            activeTask = nil
-            activeID = nil
-            activeLease?.release()
-            activeLease = nil
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
-        guard context.generation == generation else {
-            return ProviderAuthResult(outcome: .cancelled, providerID: providerID, errorCode: "ENV_NETWORK_CHANGED")
+        activeTask = nil
+        do {
+            let completion = try send("complete", [
+                "generation": context.generation, "provider": result.providerID.rawValue,
+                "cancelled": Task.isCancelled, "outcome": result.outcome.rawValue,
+                "operation": operation.rawValue,
+                "error_code": result.errorCode as Any? ?? NSNull(), "retryable": result.retryable,
+                "session": ["state": result.sessionState.rawValue],
+                "now": clock().timeIntervalSince1970,
+                "jitter": result.retryable ? jitterFraction() : 0,
+            ])
+            if completion["action"] as? String == "blocked" {
+                return ProviderAuthResult(
+                    outcome: .cancelled, providerID: result.providerID,
+                    errorCode: completion["error_code"] as? String ?? "INTERNAL_ERROR"
+                )
+            }
+            return result
+        } catch {
+            return .blocked(result.providerID, Self.errorCode(error))
         }
-        return result
     }
 
     public func status(
         context: CampusNetworkContext,
         usernames: [CampusProviderID: String]
     ) async -> CampusCoordinatorStatus {
-        guard context.generation == generation else {
-            return CampusCoordinatorStatus(errorCode: "ENV_NETWORK_CHANGED")
-        }
-        guard activeTask == nil, !statusInProgress else {
-            return CampusCoordinatorStatus(errorCode: "OPERATION_IN_PROGRESS")
+        do {
+            let valid = try validate(context)
+            if let errorCode = valid["error_code"] as? String {
+                return CampusCoordinatorStatus(errorCode: errorCode)
+            }
+        } catch {
+            return CampusCoordinatorStatus(errorCode: Self.errorCode(error))
         }
         let lease: AuthenticationOperationLease
         do {
-            guard let acquired = try operationLock.tryAcquire() else {
+            guard let acquired = try await acquireOperationSlot(timeout: statusWaitTimeout) else {
                 return CampusCoordinatorStatus(errorCode: "OPERATION_IN_PROGRESS")
             }
             lease = acquired
         } catch {
-            return CampusCoordinatorStatus(errorCode: "OPERATION_IN_PROGRESS")
+            return CampusCoordinatorStatus(errorCode: Self.errorCode(error))
         }
-        statusInProgress = true
-        defer {
-            statusInProgress = false
-            lease.release()
-        }
-
-        var verified: [(any NetworkAuthProvider, ProviderProbe)] = []
-        var sawAmbiguous = false
-        for provider in providers where settings.isEnabled(provider.providerID) {
-            guard !Task.isCancelled else {
-                return CampusCoordinatorStatus(errorCode: "OPERATION_CANCELLED")
+        defer { releaseOperationSlot(lease) }
+        do {
+            let (decision, probes) = try await select(.status, context: context)
+            if let errorCode = decision["error_code"] as? String {
+                return CampusCoordinatorStatus(errorCode: errorCode)
             }
-            let probe = await provider.probeEnvironment(context)
-            if probe.support == .ambiguous { sawAmbiguous = true }
-            if probe.isVerified { verified.append((provider, probe)) }
-        }
-        guard context.generation == generation else {
-            return CampusCoordinatorStatus(errorCode: "ENV_NETWORK_CHANGED")
-        }
-        guard !sawAmbiguous, verified.count <= 1 else {
-            state = .ambiguous
-            return CampusCoordinatorStatus(errorCode: "ENV_AMBIGUOUS")
-        }
-        guard let (provider, probe) = verified.first else {
-            state = .nonCampus
-            let anyEnabled = settings.dormEnabled || settings.teachingEnabled
-            return CampusCoordinatorStatus(
-                errorCode: anyEnabled ? "ENV_NON_CAMPUS" : "PROVIDER_DISABLED"
+            guard let id = Self.providerID(decision),
+                  let provider = provider(id), let probe = probes[id] else {
+                return CampusCoordinatorStatus(errorCode: "INTERNAL_ERROR")
+            }
+            let session = await provider.sessionStatus(
+                context, probe: probe, username: usernames[id] ?? ""
             )
+            let result = try transition("session", .status, context, fields: [
+                "provider": id.rawValue, "session": Self.sessionFacts(session),
+            ])
+            if let errorCode = result["error_code"] as? String {
+                return CampusCoordinatorStatus(providerID: id, errorCode: errorCode)
+            }
+            return CampusCoordinatorStatus(providerID: id, session: session, errorCode: session.errorCode)
+        } catch {
+            return CampusCoordinatorStatus(errorCode: Self.errorCode(error))
         }
-        state = .checkingSession(provider.providerID)
-        let session = await provider.sessionStatus(
-            context,
-            probe: probe,
-            username: usernames[provider.providerID] ?? ""
-        )
-        guard context.generation == generation, !Task.isCancelled else {
-            state = .cancelled
-            return CampusCoordinatorStatus(
-                providerID: provider.providerID,
-                errorCode: "ENV_NETWORK_CHANGED"
-            )
-        }
-        switch session.state {
-        case .online: state = .online(provider.providerID)
-        case .offline: state = .offline(provider.providerID)
-        case .unknown, .blocked: state = .idle
-        }
-        return CampusCoordinatorStatus(
-            providerID: provider.providerID,
-            session: session,
-            errorCode: session.errorCode
-        )
     }
 
-    private static func performLogin(
-        providers: [any NetworkAuthProvider],
-        broker: any CampusCredentialBroker,
+    private func perform(
+        _ operation: Operation,
         context: CampusNetworkContext,
         username: String,
-        requestedProvider: CampusProviderID?,
-        settings: CampusCoordinatorSettings,
-        fatalErrors: [CampusProviderID: String],
-        backoffUntil: [CampusProviderID: Date],
-        now: Date,
-        allowDeviceReplacement: Bool,
-        allowMissingExactDormSession: Bool,
+        requested: CampusProviderID?,
+        automatic: Bool,
         credentialAuthorization: (@Sendable () async -> Bool)?
     ) async -> ProviderAuthResult {
-        var probes: [ProviderProbe] = []
-        for provider in providers {
-            guard !Task.isCancelled else { return cancelled(requestedProvider ?? provider.providerID) }
-            probes.append(await provider.probeEnvironment(context))
-        }
-        guard !Task.isCancelled else { return cancelled(requestedProvider ?? .dorm) }
-        let verified = probes.filter(\.isVerified)
-        if probes.contains(where: { $0.support == .ambiguous }) || verified.count > 1 {
-            return .blocked(requestedProvider ?? verified.first?.providerID ?? .dorm, "ENV_AMBIGUOUS")
-        }
-        guard let probe = verified.first else {
-            let uncertain = probes.contains { $0.confidence != .verified && $0.support != .unsupported }
-            return .blocked(requestedProvider ?? .dorm, uncertain ? "ENV_AMBIGUOUS" : "ENV_NON_CAMPUS")
-        }
-        if let requestedProvider, requestedProvider != probe.providerID {
-            return .blocked(requestedProvider, "ENV_AMBIGUOUS")
-        }
-        guard settings.isEnabled(probe.providerID) else {
-            return .blocked(probe.providerID, "PROVIDER_DISABLED")
-        }
-        if let fatal = fatalErrors[probe.providerID] {
-            return .blocked(probe.providerID, fatal)
-        }
-        if let until = backoffUntil[probe.providerID], now < until {
-            return .blocked(probe.providerID, "PROVIDER_BACKING_OFF")
-        }
-        guard let provider = providers.first(where: { $0.providerID == probe.providerID }) else {
-            return .blocked(probe.providerID, "INTERNAL_ERROR")
-        }
-        let session = await provider.sessionStatus(context, probe: probe, username: username)
-        guard !Task.isCancelled else { return cancelled(probe.providerID) }
-        if allowMissingExactDormSession {
-            guard probe.providerID == .dorm else {
-                return .blocked(probe.providerID, "PROVIDER_DISABLED", session: session)
-            }
-            switch session.exactOnlineRecordPresent {
-            case .some(true):
-                return .blocked(
-                    probe.providerID,
-                    "NET_CAMPUS_EGRESS_UNAVAILABLE",
-                    session: session
-                )
-            case .some(false):
-                guard session.accountMatch != .differs,
-                      session.onlineDeviceCount != nil,
-                      session.onlineDeviceLimit == CampusOnlineDevicePolicy.dormLimit else {
-                    return .blocked(probe.providerID, "SESSION_UNKNOWN", session: session)
-                }
-            case .none:
-                return .blocked(probe.providerID, "SESSION_UNKNOWN", session: session)
-            }
-        } else {
-            if session.state == .online, session.accountMatch == .matches {
-                return ProviderAuthResult(
-                    outcome: .unchanged,
-                    providerID: probe.providerID,
-                    sessionState: .online,
-                    accountMatch: .matches,
-                    clientIP: session.clientIP,
-                    onlineDeviceCount: session.onlineDeviceCount,
-                    onlineDeviceLimit: session.onlineDeviceLimit,
-                    errorCode: "SESSION_ONLINE"
-                )
-            }
-            guard session.state == .offline else {
-                return .blocked(
-                    probe.providerID,
-                    session.errorCode ?? "SESSION_UNKNOWN",
-                    session: session
-                )
-            }
-        }
-
-        // A real Dorm provider always reports the fixed limit even when the
-        // portal list itself is unavailable.  That combination (known policy,
-        // unknown count) is fail-closed and must never fall through to a
-        // credential read.  Legacy provider doubles that predate the count
-        // fields leave both values nil and retain their existing behavior.
-        if probe.providerID == .dorm,
-           session.onlineDeviceLimit != nil,
-           session.onlineDeviceCount == nil {
-            return .blocked(probe.providerID, "SESSION_UNKNOWN", session: session)
-        }
-
-        // A Dorm count is authoritative only when the portal supplied both
-        // values.  Unknown counts are handled by the provider as an unknown
-        // session and never reach credential access.  The fixed policy fallback
-        // keeps compatibility with older provider implementations that expose
-        // only the optional count field.
-        let configuredLimit = session.onlineDeviceLimit ?? CampusOnlineDevicePolicy.dormLimit
-        let confirmedAtDeviceLimit = probe.providerID == .dorm
-            && configuredLimit == CampusOnlineDevicePolicy.dormLimit
-            && session.onlineDeviceCount.map { $0 >= configuredLimit } == true
-        let atDeviceLimit = confirmedAtDeviceLimit
-            || session.errorCode == "AUTH_DEVICE_LIMIT"
-        if atDeviceLimit {
-            guard allowDeviceReplacement else {
-                return .blocked(probe.providerID, "AUTH_DEVICE_LIMIT", session: session)
-            }
-            guard confirmedAtDeviceLimit else {
-                return .blocked(
-                    probe.providerID,
-                    "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED",
-                    session: session
-                )
-            }
-        } else if allowDeviceReplacement {
-            // Force replacement is not a general login bypass.  Requiring a
-            // confirmed Dorm 3/3 result prevents callers from using it to skip
-            // an ordinary session or environment gate.
-            return .blocked(
-                probe.providerID,
-                "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED",
-                session: session
+        let fallback = requested ?? .dorm
+        do {
+            let (decision, probes) = try await select(
+                operation, context: context, requested: requested, automatic: automatic
             )
+            if decision["action"] as? String == "blocked" {
+                return blocked(decision, fallback: fallback)
+            }
+            guard let id = Self.providerID(decision),
+                  let provider = provider(id), let probe = probes[id] else {
+                return .blocked(fallback, "INTERNAL_ERROR")
+            }
+            if decision["action"] as? String == "logout" {
+                let result = await provider.logout(context, probe: probe, username: username)
+                return result.providerID == id ? result : .blocked(id, "INTERNAL_ERROR")
+            }
+            let session = await provider.sessionStatus(context, probe: probe, username: username)
+            let gate = try transition(
+                "session", operation, context, requested: requested, automatic: automatic,
+                fields: ["provider": id.rawValue, "session": Self.sessionFacts(session)]
+            )
+            switch gate["action"] as? String {
+            case "unchanged":
+                return ProviderAuthResult(
+                    outcome: .unchanged, providerID: id, sessionState: session.state,
+                    accountMatch: session.accountMatch, clientIP: session.clientIP,
+                    onlineDeviceCount: session.onlineDeviceCount, onlineDeviceLimit: session.onlineDeviceLimit,
+                    errorCode: gate["error_code"] as? String
+                )
+            case "credential":
+                return try await loginProvider(
+                    operation, context: context, provider: provider, probe: probe, username: username,
+                    requested: requested, automatic: automatic, credentialAuthorization: credentialAuthorization
+                )
+            case "blocked":
+                return .blocked(id, gate["error_code"] as? String ?? "INTERNAL_ERROR", session: session)
+            default:
+                return .blocked(id, "INTERNAL_ERROR")
+            }
+        } catch {
+            return .blocked(fallback, Self.errorCode(error))
         }
+    }
+
+    private func loginProvider(
+        _ operation: Operation,
+        context: CampusNetworkContext,
+        provider: any NetworkAuthProvider,
+        probe: ProviderProbe,
+        username: String,
+        requested: CampusProviderID?,
+        automatic: Bool,
+        credentialAuthorization: (@Sendable () async -> Bool)?
+    ) async throws -> ProviderAuthResult {
+        let id = provider.providerID
         if let credentialAuthorization, !(await credentialAuthorization()) {
-            return .blocked(probe.providerID, "AUTOMATION_OWNER_CONFLICT")
+            return .blocked(id, "AUTOMATION_OWNER_CONFLICT")
+        }
+        let gate = try transition(
+            "credential", operation, context, requested: requested, automatic: automatic,
+            fields: ["provider": id.rawValue]
+        )
+        guard gate["action"] as? String == "login" else {
+            return blocked(gate, fallback: id)
         }
         let credential: CredentialHandle
         do {
-            guard let opened = try await broker.openCredential(
-                for: probe.providerID,
-                username: username
-            ) else {
-                return .blocked(probe.providerID, "CRED_MISSING")
+            guard let opened = try await credentialBroker.openCredential(for: id, username: username) else {
+                return .blocked(id, "CRED_MISSING")
             }
             credential = opened
         } catch {
-            return .blocked(probe.providerID, "CRED_STORE_FAILURE")
+            return .blocked(id, "CRED_STORE_FAILURE")
         }
-        guard !Task.isCancelled else { return cancelled(probe.providerID) }
-        let result = await provider.login(
-            context,
-            probe: probe,
-            username: username,
-            credential: credential
+        let valid = try validate(context, provider: id)
+        if valid["action"] as? String != "ready" {
+            return blocked(valid, fallback: id)
+        }
+        let result = await provider.login(context, probe: probe, username: username, credential: credential)
+        return result.providerID == id ? result : .blocked(id, "INTERNAL_ERROR")
+    }
+
+    private func select(
+        _ operation: Operation,
+        context: CampusNetworkContext,
+        requested: CampusProviderID? = nil,
+        automatic: Bool = false
+    ) async throws -> ([String: Any], [CampusProviderID: ProviderProbe]) {
+        let prepared = try transition("prepare", operation, context, requested: requested, automatic: automatic)
+        guard prepared["action"] as? String == "probe" else {
+            return (prepared, [:])
+        }
+        guard let ids = prepared["providers"] as? [String] else {
+            throw CampusRustError(code: "CORE_INVALID_RESPONSE")
+        }
+        var probes: [CampusProviderID: ProviderProbe] = [:]
+        var facts: [[String: Any]] = []
+        for value in ids {
+            guard let id = CampusProviderID(rawValue: value), let provider = provider(id),
+                  probes[id] == nil else {
+                throw CampusRustError(code: "INTERNAL_ERROR")
+            }
+            let valid = try validate(context, provider: id)
+            if valid["action"] as? String != "ready" {
+                return (valid, [:])
+            }
+            let probe = await provider.probeEnvironment(context)
+            guard probe.providerID == id else {
+                throw CampusRustError(code: "INTERNAL_ERROR")
+            }
+            probes[id] = probe
+            facts.append(Self.probeFacts(probe))
+        }
+        let decision = try transition(
+            "select", operation, context, requested: requested, automatic: automatic, fields: [
+                "probes": facts, "now": clock().timeIntervalSince1970,
+            ]
         )
-        guard !Task.isCancelled else { return cancelled(probe.providerID) }
-        return result
+        return (decision, probes)
     }
 
-    private func apply(_ result: ProviderAuthResult) {
-        let providerID = result.providerID
-        if result.outcome == .succeeded || result.outcome == .unchanged {
-            failureCounts[providerID] = nil
-            backoffUntil[providerID] = nil
-            state = result.sessionState == .online ? .online(providerID) : .idle
-            return
-        }
-        if Self.fatalCodes.contains(result.errorCode ?? "") {
-            let code = result.errorCode ?? "INTERNAL_ERROR"
-            fatalErrors[providerID] = code
-            state = .fatal(providerID, code)
-            return
-        }
-        if result.retryable {
-            let count = (failureCounts[providerID] ?? 0) + 1
-            failureCounts[providerID] = count
-            let delays: [TimeInterval] = [120, 300, 600, 900]
-            let base = delays[min(count - 1, delays.count - 1)]
-            let jitter = min(0.15, max(0, jitterFraction()))
-            let until = clock().addingTimeInterval(base * (1 + jitter))
-            backoffUntil[providerID] = until
-            state = .backingOff(providerID, until)
-            return
-        }
-        state = result.outcome == .cancelled ? .cancelled : .idle
+    private func provider(_ id: CampusProviderID) -> (any NetworkAuthProvider)? {
+        providers.first { $0.providerID == id }
     }
 
-    private static func cancelled(_ providerID: CampusProviderID) -> ProviderAuthResult {
-        ProviderAuthResult(
-            outcome: .cancelled,
-            providerID: providerID,
-            errorCode: "OPERATION_CANCELLED"
-        )
+    private func validate(
+        _ context: CampusNetworkContext,
+        provider: CampusProviderID? = nil
+    ) throws -> [String: Any] {
+        try send("validate", [
+            "generation": context.generation, "cancelled": Task.isCancelled,
+            "provider": provider?.rawValue as Any? ?? NSNull(),
+        ])
     }
 
-    private static let fatalCodes: Set<String> = [
-        "AUTH_BAD_PASSWORD", "AUTH_ACCOUNT_NOT_FOUND",
-        "AUTH_ACCOUNT_BLOCKED", "AUTH_PRODUCT_SUFFIX_INVALID", "NET_TLS_FAILED",
-        "CRED_STORE_FAILURE", "CRED_MIGRATION_REQUIRED",
-    ]
+    private func transition(
+        _ step: String,
+        _ operation: Operation,
+        _ context: CampusNetworkContext,
+        requested: CampusProviderID? = nil,
+        automatic: Bool = false,
+        fields: [String: Any] = [:]
+    ) throws -> [String: Any] {
+        var args = fields
+        args["generation"] = context.generation
+        args["operation"] = operation.rawValue
+        args["requested"] = requested?.rawValue
+        args["automatic"] = automatic
+        args["automatic_enabled"] = settings.automaticEnabled
+        args["cancelled"] = Task.isCancelled
+        args["providers"] = providers.map { provider -> [String: Any] in
+            let id = provider.providerID
+            let verified = id == .dorm ? context.dormPortalIdentityVerified : context.teachingPortalIdentityVerified
+            return ["id": id.rawValue, "enabled": settings.isEnabled(id), "environment_verified": verified]
+        }
+        return try send(step, args)
+    }
+
+    private func send(_ step: String, _ args: [String: Any]) throws -> [String: Any] {
+        if machine == nil {
+            machine = try CampusRust.call("coordinator.new", ["generation": generation])["machine"] as? [String: Any]
+        }
+        guard var current = machine else { throw CampusRustError(code: "CORE_INVALID_RESPONSE") }
+        if step != "network_changed", (current["generation"] as? NSNumber)?.uint64Value != generation {
+            let response = try CampusRust.call("coordinator.network_changed", [
+                "machine": current, "generation": generation,
+            ])
+            guard let updated = response["machine"] as? [String: Any] else {
+                throw CampusRustError(code: "CORE_INVALID_RESPONSE")
+            }
+            current = updated
+        }
+        var input = args
+        input["machine"] = current
+        let response = try CampusRust.call("coordinator.\(step)", input)
+        guard let updated = response["machine"] as? [String: Any],
+              let snapshot = updated["state"] as? [String: Any],
+              let decision = response["decision"] as? [String: Any] else {
+            throw CampusRustError(code: "CORE_INVALID_RESPONSE")
+        }
+        state = try Self.decodeState(snapshot, generation: generation)
+        machine = updated
+        return decision
+    }
+
+    private static func decodeState(
+        _ snapshot: [String: Any],
+        generation: UInt64
+    ) throws -> CampusCoordinatorState {
+        switch snapshot["kind"] as? String {
+        case "idle", "logging_out": return .idle
+        case "probing": return .probing(generation)
+        case "ambiguous": return .ambiguous
+        case "non_campus": return .nonCampus
+        case "cancelled": return .cancelled
+        default: break
+        }
+        guard let provider = providerID(snapshot) else {
+            throw CampusRustError(code: "CORE_INVALID_RESPONSE")
+        }
+        switch snapshot["kind"] as? String {
+        case "checking_session": return .checkingSession(provider)
+        case "online": return .online(provider)
+        case "offline": return .offline(provider)
+        case "authorizing_credential_use": return .authorizingCredentialUse(provider)
+        case "logging_in": return .loggingIn(provider)
+        case "backing_off":
+            if let until = snapshot["until"] as? Double {
+                return .backingOff(provider, Date(timeIntervalSince1970: until))
+            }
+        case "fatal":
+            if let code = snapshot["code"] as? String { return .fatal(provider, code) }
+        default: break
+        }
+        throw CampusRustError(code: "CORE_INVALID_RESPONSE")
+    }
+
+    private static func probeFacts(_ probe: ProviderProbe) -> [String: Any] {
+        [
+            "id": probe.providerID.rawValue, "support": probe.support.rawValue,
+            "confidence": probe.confidence.rawValue, "source_verified": !probe.sourceIP.isEmpty,
+            "error_code": probe.errorCode as Any? ?? NSNull(),
+        ]
+    }
+
+    private static func sessionFacts(_ session: ProviderSessionResult) -> [String: Any] {
+        let match: Bool? = switch session.accountMatch {
+        case .matches: true
+        case .differs: false
+        case .unknown: nil
+        }
+        return [
+            "state": session.state.rawValue, "account_match": match as Any? ?? NSNull(),
+            "account_conflict": session.accountMatch == .differs,
+            "exact_online_record_present": session.exactOnlineRecordPresent as Any? ?? NSNull(),
+            "online_device_count": session.onlineDeviceCount.flatMap { $0 >= 0 ? $0 : nil } as Any? ?? NSNull(),
+            "online_device_limit": session.onlineDeviceLimit.flatMap { $0 > 0 ? $0 : nil } as Any? ?? NSNull(),
+            "error_code": session.errorCode as Any? ?? NSNull(),
+        ]
+    }
+
+    private static func providerID(_ args: [String: Any]) -> CampusProviderID? {
+        (args["provider"] as? String).flatMap(CampusProviderID.init(rawValue:))
+    }
+
+    private static func errorCode(_ error: Error) -> String {
+        if error is CancellationError { return "OPERATION_CANCELLED" }
+        return (error as? CampusRustError)?.code ?? "INTERNAL_ERROR"
+    }
+
+    private func blocked(_ decision: [String: Any], fallback: CampusProviderID) -> ProviderAuthResult {
+        .blocked(Self.providerID(decision) ?? fallback, decision["error_code"] as? String ?? "INTERNAL_ERROR")
+    }
 }

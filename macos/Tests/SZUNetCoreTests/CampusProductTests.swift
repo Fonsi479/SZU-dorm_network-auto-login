@@ -5,15 +5,20 @@ import Testing
 @Suite("Campus product configuration and CLI", .serialized)
 struct CampusProductTests {
     @Test("Dorm transport reasons are converted to the public stable-code contract")
-    func dormReasonsUseStableCodes() {
-        #expect(DormDrCOMErrorCode.login("password_error") == "AUTH_BAD_PASSWORD")
-        #expect(DormDrCOMErrorCode.login("portal_interface_changed") == "ENV_PORTAL_IDENTITY_UNVERIFIED")
-        #expect(DormDrCOMErrorCode.login("login_not_confirmed") == "AUTH_NOT_CONFIRMED")
-        #expect(DormDrCOMErrorCode.login("request_exception") == "NET_TIMEOUT")
-        #expect(DormDrCOMErrorCode.logout("logout_not_confirmed") == "SESSION_ONLINE")
-        #expect(DormDrCOMErrorCode.logout("session_state_unknown") == "SESSION_UNKNOWN")
-        #expect(DormDrCOMErrorCode.logout("terminal_ip_not_found") == "ENV_SOURCE_ROUTE_UNVERIFIED")
-        #expect(DormDrCOMErrorCode.logout("untrusted-server-detail") == "INTERNAL_ERROR")
+    func dormReasonsUseStableCodes() throws {
+        func code(_ reason: String, logout: Bool = false) throws -> String? {
+            try CampusRust.call("dorm.provider_result", [
+                "status": "failed", "reason": reason, "logout": logout
+            ])["error_code"] as? String
+        }
+        #expect(try code("password_error") == "AUTH_BAD_PASSWORD")
+        #expect(try code("portal_interface_changed") == "ENV_PORTAL_IDENTITY_UNVERIFIED")
+        #expect(try code("login_not_confirmed") == "AUTH_NOT_CONFIRMED")
+        #expect(try code("request_exception") == "NET_TIMEOUT")
+        #expect(try code("logout_not_confirmed", logout: true) == "SESSION_ONLINE")
+        #expect(try code("session_state_unknown", logout: true) == "SESSION_UNKNOWN")
+        #expect(try code("terminal_ip_not_found", logout: true) == "ENV_SOURCE_ROUTE_UNVERIFIED")
+        #expect(try code("untrusted-server-detail", logout: true) == "INTERNAL_ERROR")
     }
 
     @Test("a Core-verified Dorm login refreshes device occupancy once")

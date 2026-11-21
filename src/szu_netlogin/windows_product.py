@@ -31,6 +31,7 @@ from .platform_paths import get_user_log_dir
 from .platform_paths import open_path_with_default_app
 from .providers import DormDrcomProvider, TeachingSRunProvider
 from .srun_portal import RequestsSRunTransport
+from .rust_core import call as core_call
 from .state import describe_pause_state, is_paused, pause, resume
 
 try:
@@ -136,14 +137,11 @@ class WindowsEnvironmentDetector:
             if teaching_enabled
             else NetworkContext(generation)
         )
-        if teaching_context.portal_identity_verified and dorm_context.portal_identity_verified:
-            category = "ambiguous"
-        elif teaching_context.portal_identity_verified:
-            category = "teaching"
-        elif dorm_context.portal_identity_verified:
-            category = "dorm"
-        else:
-            category = "nonCampus"
+        category = core_call("environment.classify", {
+            "dorm_verified": dorm_context.portal_identity_verified,
+            "teaching_verified": teaching_context.portal_identity_verified,
+            "probes_off_campus": True,
+        })["category"]
         return EnvironmentSnapshot(
             {"dorm": dorm_context, "teaching": teaching_context},
             category,
@@ -287,50 +285,44 @@ class WindowsCampusService:
         session = selected.session
         credential_loaders = self._credential_loaders(config)
 
-        if status.network_context == "dorm" and session.state in {
-            SessionState.ONLINE,
-            SessionState.UNKNOWN,
-        }:
-            context = snapshot.contexts["dorm"]
-            direct = self.direct_egress_probe(config, context.source_ip)
-            if direct.ok:
-                return AuthResult(
-                    AuthOutcome.UNCHANGED,
-                    "dorm",
-                    session_state=SessionState.ONLINE,
-                    error_code="SESSION_ONLINE",
-                    online_device_count=session.online_device_count,
-                    online_device_limit=session.online_device_limit,
-                ), session.state.value
-            result = coordinator.recover_stale_dorm_session(
-                snapshot.contexts,
-                self._usernames(config),
-                credential_loaders,
-            )
-            return result, session.state.value
+        evidence = {
+            "provider": status.network_context, "state": session.state.value,
+            "enabled": selected.enabled, "error_code": session.error_code,
+        }
+        decision = core_call("coordinator.automatic_action", evidence)
+        if decision["action"] == "probe_egress":
+            direct = self.direct_egress_probe(config, snapshot.contexts["dorm"].source_ip)
+            if status.generation != self.generation or is_paused():
+                code = "ENV_NETWORK_CHANGED" if status.generation != self.generation else "OPERATION_CANCELLED"
+                return AuthResult(AuthOutcome.BLOCKED, "dorm", error_code=code), session.state.value
+            if direct.route != "campus-direct" or direct.reason in {"source_ip_unverified", "no_test_url"}:
+                evidence["egress"] = "unverified"
+            else:
+                evidence["egress"] = "available" if direct.ok else "unavailable"
+            decision = core_call("coordinator.automatic_action", evidence)
 
-        if session.state == SessionState.OFFLINE:
-            result = coordinator.login(
-                snapshot.contexts,
-                self._usernames(config),
-                credential_loaders,
-                requested_provider=status.network_context,
-                manual=False,
+        if decision["action"] == "recover":
+            result = coordinator.recover_stale_dorm_session(
+                snapshot.contexts, self._usernames(config), credential_loaders,
             )
             return result, session.state.value
-        if session.state == SessionState.ONLINE:
+        if decision["action"] == "login":
+            result = coordinator.login(
+                snapshot.contexts, self._usernames(config), credential_loaders,
+                requested_provider=status.network_context, manual=False,
+            )
+            return result, session.state.value
+        if decision["action"] == "online":
             return AuthResult(
-                AuthOutcome.UNCHANGED,
-                status.network_context,
-                session_state=SessionState.ONLINE,
-                error_code="SESSION_ONLINE",
+                AuthOutcome.UNCHANGED, status.network_context,
+                session_state=SessionState.ONLINE, error_code="SESSION_ONLINE",
                 online_device_count=session.online_device_count,
                 online_device_limit=session.online_device_limit,
             ), session.state.value
         return AuthResult(
             AuthOutcome.BLOCKED,
             status.network_context,
-            error_code=session.error_code or "SESSION_UNKNOWN",
+            error_code=decision.get("error_code", "INTERNAL_ERROR"),
             online_device_count=session.online_device_count,
             online_device_limit=session.online_device_limit,
         ), session.state.value

@@ -6,10 +6,17 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
+
+RUST_TARGETS = {
+    "win-amd64": "x86_64-pc-windows-msvc",
+    "win-arm64": "aarch64-pc-windows-msvc",
+}
 
 DEFAULT_VERSION = "2.0.0"
 VERSION_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)$")
@@ -44,6 +51,37 @@ def prepare_windows_assets(root: Path, version: str) -> Path:
     )
     _write_icon(asset_dir / "szu-dorm-login.ico")
     return asset_dir
+
+
+def build_rust_core(root: Path, asset_dir: Path) -> None:
+    platform = sysconfig.get_platform()
+    target = RUST_TARGETS.get(platform)
+    if target is None:
+        raise ValueError(f"请使用 Windows x64 或 ARM64 的原生 Python，当前平台为 {platform}")
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
+    cargo = shutil.which("cargo") or str(cargo_home / "bin" / "cargo.exe")
+    core = root / "rust" / "core"
+    target_dir = core / "target"
+    environment = os.environ.copy()
+    flags = environment.get("CARGO_ENCODED_RUSTFLAGS")
+    if flags is None:
+        flags = "\x1f".join(environment.get("RUSTFLAGS", "").split())
+    environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, (
+        flags,
+        f"--remap-path-prefix={root}=/szunet",
+        f"--remap-path-prefix={cargo_home}=/cargo",
+    )))
+    subprocess.run(
+        [
+            cargo, "build", "--locked", "--release", "--lib",
+            "--manifest-path", str(core / "Cargo.toml"),
+            "--target-dir", str(target_dir), "--target", target,
+        ],
+        cwd=root,
+        env=environment,
+        check=True,
+    )
+    shutil.copyfile(target_dir / target / "release" / "szu_core.dll", asset_dir / "szu_core.dll")
 
 
 def _write_version_info(
@@ -164,6 +202,12 @@ def main(argv: list[str] | None = None) -> int:
     if os.name != "nt":
         print("[失败] Windows .exe 必须在 Windows 上构建；请使用 windows-ci。", file=sys.stderr)
         return 2
+
+    try:
+        build_rust_core(root, asset_dir)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"[失败] 构建 Rust 核心失败：{exc}", file=sys.stderr)
+        return 1
 
     dist_dir = root / "dist" / "windows-app"
     work_dir = root / "build" / "windows-pyinstaller"

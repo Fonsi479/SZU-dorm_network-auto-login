@@ -7,9 +7,9 @@ Standalone App --------------------+---- high-level product controller
                                     |
 scripts / legacy host -- JSON CLI -+
              |
-   CampusNetworkCoordinator
+   Rust coordinator and scheduler
      /                   \
-DormDrCOMProvider  TeachingSRunProvider
+Rust DrCOM            Rust SRun
      \                   /
 source-bound transport + system credential broker
 ```
@@ -24,4 +24,8 @@ Dorm automatic recovery runs every 30 seconds and on network-path changes. A Por
 
 Shared automation has exactly one persistent owner. Non-owners may issue explicit manual operations, while scheduled authentication must revalidate ownership immediately before Core can open a credential. There is no automatic failover.
 
-The two platform releases share only `protocol-spec/` contracts, fixtures, vectors and error codes. macOS packages one arm64/x86_64 Swift status-bar app. Windows packages Python into separate native x64 and ARM64 PE executables and does not include macOS sources.
+The Rust crate in `rust/core/` owns protocol interpretation, request planning, environment classification, login decisions, retry deadlines and coordinator state transitions. Swift and Python adapters execute the requested effects using their native source-bound transports, clocks, cancellation primitives, operation locks and credential stores. The coordinator state belongs to its host instance and is passed back to Rust on each transition.
+
+Both adapters call the same in-process C ABI. Input and output are length-delimited JSON. The host frees each response through `szu_core_free`. The public JSON CLI is a separate command interface; credentials and protocol replies passed through the private ABI must never be written to the CLI, logs or state files.
+
+On macOS SwiftPM links the universal static XCFramework into the menu-bar app, CLI and embedded hosts. Windows packages the matching Rust DLL inside each x64 or ARM64 executable. The two releases continue to use separate platform-specific UI, packaging and signing. `protocol-spec/` contains the shared contracts and synthetic fixtures.

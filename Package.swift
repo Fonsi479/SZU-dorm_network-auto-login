@@ -20,8 +20,10 @@ let package = Package(
         ),
     ],
     targets: [
+        .binaryTarget(name: "CSZUCore", path: "macos/Vendor/CSZUCore.xcframework"),
         .target(
             name: "SZUNetCore",
+            dependencies: ["CSZUCore"],
             path: "macos/Sources/SZUNetCore",
             linkerSettings: [
                 .linkedFramework("CoreWLAN"),

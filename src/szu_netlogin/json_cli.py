@@ -14,6 +14,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from src.szu_netlogin.contracts import AuthOutcome, AuthResult, SessionState
+from src.szu_netlogin.rust_core import RustCoreError, verify_abi
 from src.szu_netlogin.windows_product import WindowsCampusService, get_process_service
 
 
@@ -123,6 +124,11 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
+        try:
+            verify_abi()
+        except RustCoreError as exc:
+            print(exc.code, file=sys.stderr)
+            return 1
         validate_request(
             {
                 "schemaVersion": 1,

@@ -40,11 +40,11 @@ macOS 与 Windows 始终使用独立 Tag、Release 和资产，但 v2 源码统�
 
 ## 独立发行
 
-macOS 与 Windows 使用同一份协议契约、Fixture 和错误码，但构建物完全独立，不互相携带运行时或桌面代码。
+macOS 与 Windows 在进程内调用同一份 Rust 核心，处理宿舍 DrCOM、教学区深澜、登录调度和状态转换。macOS 用 Swift 集成菜单栏和钥匙串，Windows 用 Python 集成桌面窗口和凭据管理器。两端分别构建和发布。
 
 ### macOS
 
-- macOS 13 或更新版本；单一通用 App 同时包含 arm64 与 x86_64，使用原生 Swift、AppKit/SwiftUI、Network.framework、Security、ServiceManagement。
+- macOS 13 或更新版本，单一通用 App 同时包含 arm64 与 x86_64。Swift 界面和系统集成使用 AppKit/SwiftUI、Network.framework、Security、ServiceManagement，协议与状态机通过进程内 Rust 静态库运行。
 - 为兼容 1.x 升级、Bundle ID、Keychain 与登录项，App Bundle 仍名为 `SZU Dorm Login.app`；这不表示 v2 仅支持 Dorm。
 - 最终 App 不依赖 Python，也不依赖 Codex 管家仓库或外部相对路径 Package。
 - 独立 App 保持状态栏形态，不打开主窗口；状态栏提供 Dorm/Teaching 状态与开关、暂停/恢复、立即检查、明确登录、设置、诊断和退出。
@@ -59,6 +59,15 @@ bash scripts/build_app.sh
 bash scripts/verify_app.sh
 ```
 
+SwiftPM 使用仓库中的通用 XCFramework。修改 `rust/core/` 源码后，用 Rust/Cargo 和 Xcode 更新静态库及构建记录：
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+python3 scripts/prepare_macos_rust.py
+```
+
+生成发行 ZIP 的构建环境也需要 Cargo 和锁定版本的本地依赖缓存，用于生成 SBOM。可以在打包前通过 `cargo fetch --locked --manifest-path rust/core/Cargo.toml` 准备缓存。
+
 App 产物：
 
 ```text
@@ -67,21 +76,23 @@ dist/SZU Dorm Login.app
 
 ### Windows
 
-- Windows 10/11；分别生成原生 x64 与 ARM64 包，最终用户无需安装 Python。
+- Windows 10/11 分别提供原生 x64 和 ARM64 包。两个可执行文件都内置 Rust 核心，用户可直接运行。
 - `SZU Campus Network.exe` 是 GUI；`szu-campus-netctl.exe` 是 JSON CLI。
 - 密码只通过 GUI 写入 Windows Credential Manager；CLI 不接受密码字段、参数、环境变量或配置值。
 
-源码检查（可在非 Windows 开发机运行）：
+可在其他平台先构建本机 Rust 动态库，再运行 Python 源码检查。
 
 ```bash
+cargo build --locked --release --manifest-path rust/core/Cargo.toml
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 python3 scripts/verify_windows_package.py --package-root .
 ```
 
-PE 必须在 Windows 或 Windows CI 中构建：
+在 Windows 上使用同架构的 Python、Rust MSVC 目标及对应的 Visual Studio C++ 构建工具生成 PE 文件。
 
 ```powershell
-# x64；ARM64 改用 requirements-windows-arm64.lock 和 --architecture arm64
+# x64。ARM64 改用 aarch64-pc-windows-msvc、requirements-windows-arm64.lock 和 --architecture arm64
+rustup target add x86_64-pc-windows-msvc
 py -3 -m pip install --require-hashes -r requirements-windows.lock
 py -3 scripts\build_windows_exe.py --version 2.0.0
 py -3 scripts\build_windows_package.py --version 2.0.0 --release-label beta.1 --architecture x64

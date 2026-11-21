@@ -11,7 +11,7 @@ datas = [(str(ROOT / "config.example.yaml"), "."), *copy_metadata("keyring")]
 a = Analysis(
     [str(ROOT / "src" / "szu_netlogin" / "json_cli.py")],
     pathex=[str(ROOT)],
-    binaries=[],
+    binaries=[(str(ASSET_DIR / "szu_core.dll"), ".")],
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

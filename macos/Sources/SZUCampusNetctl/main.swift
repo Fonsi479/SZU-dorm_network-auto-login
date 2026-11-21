@@ -331,7 +331,12 @@ private enum CampusContainingApplication {
 
 private actor OfflineSelfTestHandler: CampusCLIHandling {
     func handle(_ request: CampusCLIRequest) async -> CampusCLIResponse {
-        CampusCLIResponse(
+        do {
+            try CampusRust.checkABI()
+        } catch {
+            return .blocked(requestId: request.requestId, code: "INTERNAL_ERROR")
+        }
+        return CampusCLIResponse(
             requestId: request.requestId,
             outcome: .unchanged,
             provider: request.provider.rawValue,

@@ -71,6 +71,9 @@ class SessionResult:
     # identities never cross the provider boundary.
     online_device_count: int | None = None
     online_device_limit: int | None = None
+    # The portal explicitly reported another account. A failed local
+    # account-and-IP tuple match alone does not establish that conflict.
+    account_conflict: bool = False
 
 
 @dataclass(frozen=True)

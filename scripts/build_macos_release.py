@@ -88,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copytree(source_app, package_root / APP_NAME, symlinks=True)
     for name in ("README.md", "LICENSE", "SECURITY.md", "PRIVACY.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(root / name, package_root / name)
+    shutil.copy2(root / "rust/core/THIRD_PARTY_LICENSES.txt", package_root / "RUST-THIRD-PARTY-LICENSES.txt")
     run(
         [
             "python3", "scripts/generate_sbom.py", "--platform", "macos",

@@ -122,19 +122,8 @@ public final class LoginCoordinator {
                 username: configuration.user.username,
                 sourceIP: status.sourceIP
             )
-            if session.state == .online {
-                return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
-            }
-            guard session.state == .offline,
-                  session.errorCode != "SESSION_UNKNOWN" else {
-                return unchanged("会话状态无法确认", "为避免误发凭据，本轮未登录。", "session_unverified")
-            }
-            if Self.isAtDormDeviceLimit(session) {
-                return unchanged(
-                    "校园网在线设备已达上限",
-                    "检测到账号已有 3 台设备在线，本轮未读取或发送账号密码。",
-                    "AUTH_DEVICE_LIMIT"
-                )
+            if let stop = try credentialDecision(session, force: false) {
+                return stop
             }
             try Task.checkCancellation()
             guard let password = try currentPassword(configuration: configuration), !password.isEmpty else {
@@ -192,23 +181,8 @@ public final class LoginCoordinator {
                 username: configuration.user.username,
                 sourceIP: status.sourceIP
             )
-            if session.state == .online {
-                return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
-            }
-            guard session.state == .offline,
-                  session.errorCode != "SESSION_UNKNOWN" else {
-                return unchanged(
-                    "会话状态无法确认",
-                    "为避免误发凭据，本轮未执行强制切换。",
-                    "session_unverified"
-                )
-            }
-            guard Self.isConfirmedDormDeviceLimit(session) else {
-                return unchanged(
-                    "未达到设备上限",
-                    "仅在确认账号已有 3 台设备在线时允许强制切换。",
-                    "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED"
-                )
+            if let stop = try credentialDecision(session, force: true) {
+                return stop
             }
             try Task.checkCancellation()
             guard let password = try currentPassword(configuration: configuration), !password.isEmpty else {
@@ -256,19 +230,8 @@ public final class LoginCoordinator {
                 username: configuration.user.username,
                 sourceIP: status.sourceIP
             )
-            if session.state == .online {
-                return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
-            }
-            guard session.state == .offline,
-                  session.errorCode != "SESSION_UNKNOWN" else {
-                return unchanged("会话状态无法确认", "为避免误发凭据，本轮未自动登录。", "session_unverified")
-            }
-            if Self.isAtDormDeviceLimit(session) {
-                return unchanged(
-                    "校园网在线设备已达上限",
-                    "检测到账号已有 3 台设备在线，本轮未读取或发送账号密码。",
-                    "AUTH_DEVICE_LIMIT"
-                )
+            if let stop = try credentialDecision(session, force: false) {
+                return stop
             }
             try Task.checkCancellation()
             guard !pauseStore.isPaused else { return paused() }
@@ -385,14 +348,25 @@ public final class LoginCoordinator {
         )
     }
 
-    private static func isAtDormDeviceLimit(_ session: ProviderSessionResult) -> Bool {
-        return isConfirmedDormDeviceLimit(session)
-            || session.errorCode == "AUTH_DEVICE_LIMIT"
-    }
-
-    private static func isConfirmedDormDeviceLimit(_ session: ProviderSessionResult) -> Bool {
-        let limit = session.onlineDeviceLimit ?? CampusOnlineDevicePolicy.dormLimit
-        return limit == CampusOnlineDevicePolicy.dormLimit
-            && session.onlineDeviceCount.map { $0 >= limit } == true
+    private func credentialDecision(_ session: ProviderSessionResult, force: Bool) throws -> LoginActionResult? {
+        var facts: [String: Any] = ["state": session.state.rawValue]
+        facts["error_code"] = session.errorCode
+        facts["online_device_count"] = session.onlineDeviceCount
+        facts["online_device_limit"] = session.onlineDeviceLimit
+        if session.accountMatch != .unknown { facts["account_match"] = session.accountMatch == .matches }
+        let decision = try CampusRust.call("coordinator.legacy_session", [
+            "operation": force ? "force" : "login", "session": facts,
+        ])
+        if decision["action"] as? String == "credential" { return nil }
+        switch decision["error_code"] as? String {
+        case "SESSION_ONLINE":
+            return unchanged("校园网会话已在线", "无需重复登录。", "session_already_online")
+        case "AUTH_DEVICE_LIMIT":
+            return unchanged("校园网在线设备已达上限", "账号已有 3 台设备在线。", "AUTH_DEVICE_LIMIT")
+        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED":
+            return unchanged("未执行强制切换", "当前会话不满足强制切换条件。", "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED")
+        default:
+            return unchanged("会话状态无法确认", "本轮未登录。", "session_unverified")
+        }
     }
 }

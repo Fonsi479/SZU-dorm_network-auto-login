@@ -1,0 +1,4 @@
+module CSZUCore {
+    header "szu_core.h"
+    export *
+}

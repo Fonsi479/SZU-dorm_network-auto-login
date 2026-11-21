@@ -38,11 +38,14 @@ public struct CampusProductConfiguration: Codable, Equatable, Sendable {
 
     public static func migrating(_ legacy: AppConfiguration) -> CampusProductConfiguration {
         let username = legacy.user.username == UserConfiguration.placeholder ? "" : legacy.user.username
+        let legacyReference = legacy.keychainAccount
+        let reference = legacyReference.isEmpty || legacyReference == UserConfiguration.placeholder
+            ? Self.default.dorm.credentialReference : legacyReference
         return CampusProductConfiguration(
             dorm: CampusProviderSettings(
                 enabled: true,
                 accountLabel: username,
-                credentialReference: legacy.keychainAccount.isEmpty ? "dorm-default" : legacy.keychainAccount
+                credentialReference: reference
             ),
             teaching: CampusProviderSettings(enabled: false, credentialReference: "teaching-default")
         )

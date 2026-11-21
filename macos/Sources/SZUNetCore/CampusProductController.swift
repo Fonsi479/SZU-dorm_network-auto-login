@@ -91,14 +91,22 @@ public actor CampusProductController {
             generation: generation,
             configuration: configuration
         )
-        latestDetection = detection
-        latestStatus = await coordinator.status(
+        guard detection.context.generation == generation else { return snapshot() }
+        let refreshed = await coordinator.status(
             context: detection.context,
             usernames: [
                 .dorm: configuration.dorm.accountLabel,
                 .teaching: configuration.teaching.accountLabel,
             ]
         )
+        guard detection.context.generation == generation else { return snapshot() }
+        // A refresh that could not acquire the operation lock observed no new session.
+        if let code = refreshed.errorCode, ["OPERATION_IN_PROGRESS", "OPERATION_CANCELLED"].contains(code),
+           latestStatus != nil {
+            return snapshot()
+        }
+        latestDetection = detection
+        latestStatus = refreshed
         return snapshot()
     }
 
@@ -163,17 +171,28 @@ public actor CampusProductController {
     /// source-bound external probe and the exact-online-record recovery gate.
     public func recoverAutomatically() async -> ProviderAuthResult {
         let initial = await login(requestedProvider: nil, automatic: true)
-        guard initial.errorCode == "SESSION_ONLINE"
-                || initial.errorCode == "SESSION_UNKNOWN",
-              let detection = latestDetection,
-              detection.category == .dorm else {
-            return initial
-        }
-
-        let egress = await directEgressProbe.check(context: detection.context)
-        guard !egress.available else { return initial }
-        guard egress.evidenceCode == "CAMPUS_EGRESS_UNAVAILABLE" else {
-            return initial
+        guard let detection = latestDetection else { return initial }
+        var evidence: [String: Any] = [
+            "provider": detection.category.rawValue,
+            "state": initial.sessionState.rawValue,
+            "enabled": configuration.automaticEnabled && !pauseStore.isPaused,
+            "initial_login": true,
+        ]
+        evidence["error_code"] = initial.errorCode
+        do {
+            let first = try CampusRust.call("coordinator.automatic_action", evidence)
+            guard first["action"] as? String == "probe_egress" else { return initial }
+            let egress = await directEgressProbe.check(context: detection.context)
+            guard !Task.isCancelled, detection.context.generation == generation else {
+                return .blocked(.dorm, "ENV_NETWORK_CHANGED")
+            }
+            evidence["egress"] = egress.available ? "available"
+                : (egress.evidenceCode == "CAMPUS_EGRESS_UNAVAILABLE" ? "unavailable" : "unverified")
+            evidence["enabled"] = configuration.automaticEnabled && !pauseStore.isPaused
+            let next = try CampusRust.call("coordinator.automatic_action", evidence)
+            guard next["action"] as? String == "recover" else { return initial }
+        } catch {
+            return .blocked(initial.providerID, "INTERNAL_ERROR")
         }
 
         let account = configuration.dorm.accountLabel

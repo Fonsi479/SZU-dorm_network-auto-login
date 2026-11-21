@@ -22,3 +22,6 @@ These values are used only as protocol facts to verify this repository's clean-r
 - Pillow, HPND.
 
 The generated SBOM records the resolved versions used for a release. A maintainer must recheck dependency license metadata before public distribution.
+
+The shared Rust library includes the dependencies in `rust/core/Cargo.lock`.
+The crate license texts are collected in `rust/core/THIRD_PARTY_LICENSES.txt`.

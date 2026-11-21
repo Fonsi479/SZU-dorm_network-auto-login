@@ -37,6 +37,11 @@ SOURCE_REQUIRED_PATHS = (
     "src/szu_netlogin/windows_product.py",
     "src/szu_netlogin/coordinator.py",
     "src/szu_netlogin/platform_paths.py",
+    "src/szu_netlogin/rust_core.py",
+    "rust/core/Cargo.toml",
+    "rust/core/Cargo.lock",
+    "rust/core/THIRD_PARTY_LICENSES.txt",
+    "rust/core/src/lib.rs",
 )
 
 def verify_source(root: Path) -> list[str]:
@@ -65,11 +70,19 @@ def verify_source(root: Path) -> list[str]:
     protocol_source = _read_text(root / "src/szu_netlogin/dorm_drcom_client.py", failures)
     if "Get-NetAdapter" in protocol_source or "_get_windows_terminal_mac_for_ip" in protocol_source:
         failures.append("登录核心仍在读取 Windows 网卡 MAC")
-    if "def session_fact" not in protocol_source or "/drcom/chkstatus" not in protocol_source:
+    dorm_sources = [
+        *(root / "rust" / "core" / "src" / "dorm").rglob("*.rs"),
+        root / "rust" / "core" / "src" / "dorm.rs",
+    ]
+    rust_protocol = "\n".join(_read_text(path, failures) for path in dorm_sources)
+    if "def session_fact" not in protocol_source or "/drcom/chkstatus" not in rust_protocol:
         failures.append("登录核心缺少门户会话事实读取")
 
     spec = _read_text(root / "packaging/windows/SZUDormLogin.spec", failures)
-    for marker in ('name="SZU Campus Network"', "console=False", "uac_admin=False"):
+    for marker in (
+        'name="SZU Campus Network"', "console=False", "uac_admin=False",
+        'binaries=[(str(ASSET_DIR / "szu_core.dll"), ".")]',
+    ):
         if marker not in spec:
             failures.append(f"Windows GUI spec 缺少安全构建标记：{marker}")
     cli_spec = _read_text(root / "packaging/windows/SZUCampusNetCtl.spec", failures)
@@ -77,6 +90,7 @@ def verify_source(root: Path) -> list[str]:
         'name="szu-campus-netctl"',
         "console=True",
         'version=str(ASSET_DIR / "cli-version-info.txt")',
+        'binaries=[(str(ASSET_DIR / "szu_core.dll"), ".")]',
         "uac_admin=False",
     ):
         if marker not in cli_spec:
@@ -87,7 +101,7 @@ def verify_source(root: Path) -> list[str]:
             failures.append(f"Windows 资产输入引用 macOS 内容：{marker}")
 
     for source_path in sorted(root.rglob("*.py")):
-        if any(part in {".venv-szu-dorm-login", "build", "dist", "__pycache__", "macos"} for part in source_path.parts):
+        if any(part in {".venv-szu-dorm-login", "build", "dist", "__pycache__", "macos", "target"} for part in source_path.parts):
             continue
         try:
             ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
@@ -186,6 +200,7 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         "PRIVACY.txt",
         "CHANGELOG.txt",
         "THIRD_PARTY_NOTICES.txt",
+        "RUST-THIRD-PARTY-LICENSES.txt",
         "SBOM.spdx.json",
         "BUILD-PROVENANCE.json",
     ):
@@ -206,6 +221,7 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         "PRIVACY.txt",
         "CHANGELOG.txt",
         "THIRD_PARTY_NOTICES.txt",
+        "RUST-THIRD-PARTY-LICENSES.txt",
         "SBOM.spdx.json",
         "BUILD-PROVENANCE.json",
     }

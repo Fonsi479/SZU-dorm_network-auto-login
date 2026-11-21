@@ -15,7 +15,7 @@ from scripts.build_windows_package import (
     normalize_release_label as normalize_windows_release_label,
     verify_frozen_self_test,
 )
-from scripts.generate_sbom import git_revision
+from scripts.generate_sbom import generate, git_revision
 from scripts.scan_release_artifacts import scan_directory, scan_zip
 from scripts.verify_windows_package import verify_executable, verify_release, verify_source
 
@@ -94,6 +94,30 @@ class WindowsPackagingTests(unittest.TestCase):
         ):
             self.assertEqual(git_revision(Path("C:/offline-build")), "NOASSERTION")
 
+    def test_arm64_sbom_uses_its_own_python_lock_and_locked_rust_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "requirements-windows.lock").write_text("charset-normalizer==3.4.9\n")
+            continuation = "\\" + "\n"
+            (root / "requirements-windows-arm64.lock").write_text(
+                "charset-normalizer==3.5.1 " + continuation
+                + "    --hash=sha256:" + "a" * 64 + "\n"
+            )
+            with mock.patch("scripts.generate_sbom.cargo_packages", return_value=[
+                ("encoding_rs", "0.8.44", "BSD-3-Clause"),
+            ]) as cargo:
+                payload = generate(root, "windows", windows_architecture="arm64")
+        cargo.assert_called_once_with(root, "aarch64-pc-windows-msvc")
+        self.assertEqual(payload["name"], "SZU-Campus-Network-windows-arm64-2.0.0")
+        locators = {
+            ref["referenceLocator"]
+            for package in payload["packages"]
+            for ref in package.get("externalRefs", [])
+        }
+        self.assertIn("pkg:cargo/encoding_rs@0.8.44", locators)
+        self.assertIn("pkg:pypi/charset-normalizer@3.5.1", locators)
+        self.assertNotIn("pkg:pypi/charset-normalizer@3.4.9", locators)
+
     def test_frozen_self_test_uses_argument_array_and_bounded_runtime(self):
         executable = Path("C:/offline-build/SZU Campus Network.exe")
         with (
@@ -128,6 +152,7 @@ class WindowsPackagingTests(unittest.TestCase):
             (root / "PRIVACY.txt").write_text("privacy\n", encoding="ascii")
             (root / "CHANGELOG.txt").write_text("changes\n", encoding="ascii")
             (root / "THIRD_PARTY_NOTICES.txt").write_text("notices\n", encoding="ascii")
+            (root / "RUST-THIRD-PARTY-LICENSES.txt").write_text("notices\n", encoding="ascii")
             (root / "SBOM.spdx.json").write_text("{}\n", encoding="ascii")
             (root / "BUILD-PROVENANCE.json").write_text("{}\n", encoding="ascii")
             write_release_checksums(root)

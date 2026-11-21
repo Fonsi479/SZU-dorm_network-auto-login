@@ -3,7 +3,8 @@
 - [ ] Version channel matches evidence: Beta before campus acceptance, RC after controlled Dorm/Teaching acceptance, stable only after platform signing gates.
 - [ ] macOS and Windows annotated tags point to the same reviewed immutable `main` commit.
 - [ ] Worktree is clean; no `*-local.zip` is renamed or uploaded.
-- [ ] macOS/Python tests, shared fixtures/schemas and redaction scans pass.
+- [ ] Rust/macOS/Python tests, shared fixtures/schemas and redaction scans pass.
+- [ ] `python3 scripts/prepare_macos_rust.py --check` verifies the committed macOS XCFramework against the current Rust sources and build record.
 - [ ] Dorm baseline test count has not decreased.
 - [ ] Teaching is default-off and real-campus gaps are marked `PENDING_CAMPUS_VALIDATION`.
 - [ ] macOS Release/App build, signature verification and helper CLI self-test pass.
