@@ -22,12 +22,14 @@ fi
 python3 scripts/prepare_macos_rust.py --check
 echo "正在编译原生 Swift macOS 应用…"
 ARCH_FLAGS=(--arch arm64 --arch x86_64)
+# Swift 6.3 can omit the XCFramework search path when linking multi-arch module objects.
+RUST_LIB_DIR="${PACKAGE_ROOT}/macos/Vendor/CSZUCore.xcframework/macos-arm64_x86_64"
 swift build --package-path "${PACKAGE_ROOT}" --configuration release \
   --disable-automatic-resolution "${ARCH_FLAGS[@]}" \
-  -Xswiftc -warnings-as-errors --product SZUDormLogin
+  -Xlinker "-L${RUST_LIB_DIR}" -Xswiftc -warnings-as-errors --product SZUDormLogin
 swift build --package-path "${PACKAGE_ROOT}" --configuration release \
   --disable-automatic-resolution "${ARCH_FLAGS[@]}" \
-  -Xswiftc -warnings-as-errors --product szu-campus-netctl
+  -Xlinker "-L${RUST_LIB_DIR}" -Xswiftc -warnings-as-errors --product szu-campus-netctl
 BIN_DIR="$(swift build --package-path "${PACKAGE_ROOT}" --configuration release \
   --disable-automatic-resolution "${ARCH_FLAGS[@]}" --show-bin-path)"
 SOURCE_EXECUTABLE="${BIN_DIR}/SZUDormLogin"
