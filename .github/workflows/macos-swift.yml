@@ -28,6 +28,11 @@ jobs:
       - name: Test shared Rust core
         run: cargo test --locked --manifest-path rust/core/Cargo.toml
 
+      # The offline SBOM reads the full lockfile, including non-host dependencies.
+      - name: Fetch locked Rust dependencies for the macOS SBOM
+        if: github.event_name != 'pull_request'
+        run: cargo fetch --locked --manifest-path rust/core/Cargo.toml
+
       - name: Run Swift core checks
         run: bash scripts/run_swift_checks.sh
 
