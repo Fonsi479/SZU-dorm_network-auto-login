@@ -260,7 +260,12 @@ public actor CampusNetworkCoordinator {
                 "cancelled": Task.isCancelled, "outcome": result.outcome.rawValue,
                 "operation": operation.rawValue,
                 "error_code": result.errorCode as Any? ?? NSNull(), "retryable": result.retryable,
-                "session": ["state": result.sessionState.rawValue],
+                "session": [
+                    "state": result.sessionState.rawValue,
+                    "session_matches": result.accountMatch == .matches
+                        && context.sourceRouteBound && !context.sourceIP.isEmpty
+                        && result.clientIP == context.sourceIP,
+                ] as [String: Any],
                 "now": clock().timeIntervalSince1970,
                 "jitter": result.retryable ? jitterFraction() : 0,
             ])

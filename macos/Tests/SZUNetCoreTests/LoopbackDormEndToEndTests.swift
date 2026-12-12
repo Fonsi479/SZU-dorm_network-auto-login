@@ -58,6 +58,56 @@ struct LoopbackDormEndToEndTests {
         #expect(afterLogin.lastErrorCode == nil)
     }
 
+    @Test("a second portal eviction can recover on the next probe, but repeated evictions stay paced")
+    func repeatedEvictionRecovery() async throws {
+        let server = try LoopbackDormPortalServer(
+            expectedUsername: "synthetic-student", expectedPassword: "synthetic-password",
+            clientIP: "127.0.0.1", initiallyOnline: true
+        )
+        defer { server.stop() }
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let broker = MutableCredentialBroker(password: "synthetic-password")
+        let clock = PacingClock()
+        let controller = try makeController(
+            root: root, port: server.port, broker: broker, clock: { clock.now }
+        )
+        #expect(await controller.recoverAutomatically().errorCode == "SESSION_ONLINE")
+        server.evictClient()
+        #expect(await controller.recoverAutomatically().outcome == .succeeded)
+        #expect(server.loginRequests == 1)
+
+        // chkstatus reports offline while the device list is unavailable.
+        server.evictClient()
+        clock.set(29)
+        let early = await controller.recoverAutomatically()
+        #expect(early.sessionState == .offline)
+        #expect(early.onlineDeviceCount == nil)
+        #expect(early.errorCode == "PROVIDER_BACKING_OFF")
+        #expect(await broker.readCount == 1)
+        clock.set(31)
+        let second = await controller.recoverAutomatically()
+        #expect(second.outcome == .succeeded)
+        #expect(second.sessionState == .online)
+        #expect(second.accountMatch == .matches)
+        #expect(server.isOnline)
+        #expect(server.loginRequests == 2)
+        #expect(await broker.readCount == 2)
+        #expect(await controller.recoverAutomatically().errorCode == "SESSION_ONLINE")
+
+        server.evictClient()
+        for seconds in [61.0, 120, 150] {
+            clock.set(seconds)
+            #expect(await controller.recoverAutomatically().errorCode == "PROVIDER_BACKING_OFF")
+        }
+        #expect(server.loginRequests == 2)
+        #expect(await broker.readCount == 2)
+        clock.set(151)
+        #expect(await controller.recoverAutomatically().outcome == .succeeded)
+        #expect(server.loginRequests == 3)
+        #expect(await broker.readCount == 3)
+    }
+
     @Test("stale online session with unavailable direct egress recovers over real loopback HTTP")
     func staleOnlineSessionRecoversAutomatically() async throws {
         let server = try LoopbackDormPortalServer(
@@ -177,7 +227,8 @@ struct LoopbackDormEndToEndTests {
         root: URL,
         port: UInt16,
         broker: MutableCredentialBroker,
-        directEgressAvailable: Bool = true
+        directEgressAvailable: Bool = true,
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) throws -> CampusProductController {
         var legacy = AppConfiguration.default
         legacy.user.username = "synthetic-student"
@@ -216,6 +267,7 @@ struct LoopbackDormEndToEndTests {
             providers: [provider],
             credentialBroker: broker,
             settings: productConfig.coordinatorSettings,
+            clock: clock,
             authenticationLockURL: root.appendingPathComponent("auth.lock")
         )
         return CampusProductController(
@@ -292,6 +344,7 @@ private final class LoopbackDormPortalServer: @unchecked Sendable {
     private let expectedPassword: String
     private let clientIP: String
     private var online: Bool
+    private var listUnavailableWhileOffline = false
     private var omitExactRecord: Bool
     private var otherDevices: Int
     private let emptyRetCodeFailurePrompt: String?
@@ -306,6 +359,13 @@ private final class LoopbackDormPortalServer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return online
+    }
+
+    func evictClient() {
+        lock.lock()
+        defer { lock.unlock() }
+        online = false
+        listUnavailableWhileOffline = true
     }
 
     var loginRequests: Int {
@@ -461,6 +521,9 @@ private final class LoopbackDormPortalServer: @unchecked Sendable {
             return #"\#(cb)({"result":\#(result),"uid":"\#(uid)","v46ip":"\#(clientIP)","ss4":"000000000000"});"#
         }
         if path.hasSuffix("/eportal/portal/online_list") {
+            if !online && listUnavailableWhileOffline {
+                return #"\#(cb)({"result":0});"#
+            }
             var rows: [String] = []
             if online && !omitExactRecord {
                 rows.append(

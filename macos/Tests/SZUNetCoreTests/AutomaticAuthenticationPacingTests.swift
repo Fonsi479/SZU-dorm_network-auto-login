@@ -56,6 +56,51 @@ struct AutomaticAuthenticationPacingTests {
         #expect(await fixture.provider.loginCount == 3)
     }
 
+    @Test("a verified login allows one offline retry, never an online or unknown-session login")
+    func verifiedDisconnectRetry() async {
+        let fixture = PacingFixture(result: .init(
+            outcome: .succeeded, providerID: .dorm, sessionState: .online,
+            accountMatch: .matches, clientIP: "198.51.100.27"
+        ))
+        defer { fixture.cleanup() }
+        #expect(await fixture.login().outcome == .succeeded)
+        fixture.clock.set(29)
+        #expect(await fixture.login().errorCode == "PROVIDER_BACKING_OFF")
+        #expect(await fixture.coordinator.state == .backingOff(.dorm, Date(timeIntervalSince1970: 30)))
+        fixture.clock.set(30)
+        await fixture.provider.setSession(.online)
+        #expect(await fixture.login().errorCode == "SESSION_ONLINE")
+        await fixture.provider.setSession(.unknown)
+        #expect(await fixture.login().errorCode == "SESSION_UNKNOWN")
+        #expect(await fixture.broker.readCount == 1)
+        await fixture.provider.setSession(.offline)
+        #expect(await fixture.login().outcome == .succeeded)
+        fixture.clock.set(60)
+        #expect(await fixture.login().errorCode == "PROVIDER_BACKING_OFF")
+        #expect(await fixture.coordinator.state == .backingOff(.dorm, Date(timeIntervalSince1970: 150)))
+        #expect(await fixture.provider.loginCount == 2)
+        #expect(await fixture.broker.readCount == 2)
+    }
+
+    @Test("manual logins, network changes and mismatched confirmations keep the full interval")
+    func disconnectRetryRequiresTheSameVerifiedNetwork() async {
+        for scenario in ["manual", "path-change", "address-mismatch", "account-mismatch"] {
+            let fixture = PacingFixture(result: .init(
+                outcome: .succeeded, providerID: .dorm, sessionState: .online,
+                accountMatch: scenario == "account-mismatch" ? .differs : .matches,
+                clientIP: scenario == "address-mismatch" ? "198.51.100.28" : "198.51.100.27"
+            ))
+            defer { fixture.cleanup() }
+            #expect(await fixture.login(automatic: scenario != "manual").outcome == .succeeded)
+            let generation: UInt64 = scenario == "path-change" ? 1 : 0
+            if generation != 0 { await fixture.coordinator.networkChanged(to: generation) }
+            fixture.clock.set(31)
+            #expect(await fixture.login(generation: generation).errorCode == "PROVIDER_BACKING_OFF")
+            #expect(await fixture.broker.readCount == 1)
+            #expect(await fixture.provider.loginCount == 1)
+        }
+    }
+
     @Test("a sent request remains paced when a path change cancels its result")
     func cancelledResponseStillConsumesBudget() async {
         let fixture = PacingFixture(holdLogin: true)
@@ -112,7 +157,7 @@ struct AutomaticAuthenticationPacingTests {
     }
 }
 
-private final class PacingClock: @unchecked Sendable {
+final class PacingClock: @unchecked Sendable {
     private let lock = NSLock()
     private var seconds: TimeInterval = 0
     var now: Date {

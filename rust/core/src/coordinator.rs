@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 const MIN_AUTO_AUTH_INTERVAL: f64 = 120.0;
+const DORM_DISCONNECT_RETRY_DELAY: f64 = 30.0;
 
 #[derive(Default, Deserialize, Serialize)]
 struct Machine {
@@ -21,6 +22,8 @@ struct History {
     fatal: Option<String>,
     #[serde(default)]
     auto_not_before: Option<f64>,
+    #[serde(default)]
+    disconnect_retry_at: Option<f64>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -45,6 +48,8 @@ enum State {
     },
     LoggingIn {
         provider: String,
+        #[serde(default)]
+        can_arm_disconnect_retry: bool,
     },
     LoggingOut {
         provider: String,
@@ -123,6 +128,8 @@ struct Session {
     state: String,
     account_match: Option<bool>,
     #[serde(default)]
+    session_matches: bool,
+    #[serde(default)]
     account_conflict: bool,
     exact_online_record_present: Option<bool>,
     #[allow(dead_code)]
@@ -173,6 +180,9 @@ pub(crate) fn dispatch(op: &str, args: &Value) -> Result<Value, String> {
                 // Failure backoff, fatal fuses, and the automatic authentication
                 // pacing budget survive network/path churn so flapping interfaces
                 // cannot bypass rate limits or create login loops.
+                if let Some(history) = machine.history.get_mut("dorm") {
+                    history.disconnect_retry_at = None;
+                }
                 machine.state = State::Cancelled;
             }
             json!({"action": "ready"})
@@ -492,7 +502,18 @@ fn session(machine: &mut Machine, input: &Request) -> Value {
             }
         }
         if input.automatic {
-            if let Some(until) = history.auto_not_before.filter(|until| now < *until) {
+            // Only a fresh offline observation can spend the one extra attempt.
+            // A stale-session recovery or ambiguous portal result cannot use it.
+            let retry_at = history.disconnect_retry_at.filter(|_| {
+                input.operation == Some(Operation::Login)
+                    && confirmed_dorm_offline
+                    && session.account_match != Some(false)
+                    && session.error_code.is_none()
+            });
+            let earliest = history.auto_not_before.map(|until| {
+                retry_at.map_or(until, |retry| retry.min(until))
+            });
+            if let Some(until) = earliest.filter(|until| now < *until) {
                 machine.state = State::BackingOff {
                     provider: provider.to_owned(),
                     until,
@@ -525,8 +546,16 @@ fn credential(machine: &mut Machine, input: &Request) -> Value {
     if !is_enabled(input, provider) {
         return blocked(Some(provider), "PROVIDER_DISABLED");
     }
+    let mut can_arm_disconnect_retry = false;
     if let Some(now) = input.now {
         let history = machine.history.entry(provider.to_owned()).or_default();
+        // Consume before opening credentials, even if this operation is cancelled.
+        // A retry inside the ordinary interval cannot grant another short retry.
+        history.disconnect_retry_at = None;
+        can_arm_disconnect_retry = provider == "dorm"
+            && input.automatic
+            && input.operation == Some(Operation::Login)
+            && history.auto_not_before.is_none_or(|until| now >= until);
         let next = now + MIN_AUTO_AUTH_INTERVAL;
         history.auto_not_before = Some(
             history
@@ -536,12 +565,20 @@ fn credential(machine: &mut Machine, input: &Request) -> Value {
     }
     machine.state = State::LoggingIn {
         provider: provider.to_owned(),
+        can_arm_disconnect_retry,
     };
     json!({"action": "login", "provider": provider})
 }
 
 fn complete(machine: &mut Machine, input: &Request) -> Value {
     if input.operation == Some(Operation::Logout) {
+        if let Some(history) = input
+            .provider
+            .as_ref()
+            .and_then(|id| machine.history.get_mut(id))
+        {
+            history.disconnect_retry_at = None;
+        }
         if matches!(machine.state, State::Probing | State::LoggingOut { .. }) {
             machine.state = State::Idle;
         }
@@ -549,6 +586,17 @@ fn complete(machine: &mut Machine, input: &Request) -> Value {
     }
     if let Some(provider) = input.provider.as_deref() {
         let history = machine.history.entry(provider.to_owned()).or_default();
+        if matches!(&machine.state, State::LoggingIn {
+            provider: active, can_arm_disconnect_retry: true,
+        } if active == provider)
+            && input.outcome.as_deref() == Some("succeeded")
+            && input
+                .session
+                .as_ref()
+                .is_some_and(|s| s.state == "online" && s.session_matches)
+        {
+            history.disconnect_retry_at = input.now.map(|now| now + DORM_DISCONNECT_RETRY_DELAY);
+        }
         machine.state = match input.outcome.as_deref() {
             Some("succeeded" | "unchanged") => {
                 history.failures = 0;
