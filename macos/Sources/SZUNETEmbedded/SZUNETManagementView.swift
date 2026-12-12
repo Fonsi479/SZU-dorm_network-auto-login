@@ -144,12 +144,12 @@ public struct SZUNETManagementView: View {
             if let code = model.technicalCode {
                 Text("技术代码：\(code)")
                     .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             } else {
                 Text("最近检测：\(model.lastCheckedText)")
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(.trailing, 18)
@@ -436,7 +436,7 @@ public struct SZUNETManagementView: View {
                     Spacer(minLength: 4)
                     Text(operation.timeText)
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
                 .padding(11)
                 .background(operation.tone.fill.opacity(0.55), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -496,7 +496,7 @@ public struct SZUNETManagementView: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("账号与 Provider")
+                    Text("账号与登录区域")
                         .font(.title2.bold())
                     Text("密码留空表示保持现有钥匙串内容不变。")
                         .font(.callout)
@@ -594,7 +594,7 @@ public struct SZUNETManagementView: View {
                 detail: model.credentialDisclosure
             )
             CampusBoundaryRow(
-                title: "唯一自动化所有者",
+                title: "自动登录由一个应用负责",
                 detail: "后台认证前会再次核验所有权，避免独立 App 与内置模块重复调度。"
             )
             CampusBoundaryRow(
@@ -725,7 +725,7 @@ final class SZUNETManagementModel: ObservableObject {
         }
         if let code = visibleErrorCode { return friendlyErrorDetail(code) }
         return switch result?.sessionState {
-        case .online: "当前会话已通过 Provider 验证，可以正常使用。"
+        case .online: "已验证当前登录状态，可以正常使用。"
         case .offline:
             switch result?.networkContext {
             case .dorm: "已检测到宿舍区网络，可以执行登录。"
@@ -753,7 +753,7 @@ final class SZUNETManagementModel: ObservableObject {
             return ["点击“设置教学区登录”", "开启教学区，并选择复用宿舍区账号和密码", "保存设置后，由自动登录处理后续网络恢复"]
         }
         if visibleErrorCode != nil {
-            return ["确认校园网模块已经启用", "检查账号、Provider 与凭据设置", "刷新脱敏诊断并查看技术代码"]
+            return ["确认校园网模块已经启用", "检查登录区域、账号和密码设置", "刷新脱敏诊断并查看技术代码"]
         }
         return ["保持正确的宿舍区或教学区网络", "按需开启自动登录和连通性监测", "异常时先刷新状态再查看诊断"]
     }
@@ -790,7 +790,7 @@ final class SZUNETManagementModel: ObservableObject {
         return automaticEnabled ? "已开启" : "已关闭"
     }
     var autoLoginDetail: String {
-        automaticEnabled ? "网络恢复后由当前所有者尝试自动登录" : "已暂停后台自动登录"
+        automaticEnabled ? "网络恢复后由负责的应用尝试自动登录" : "已暂停后台自动登录"
     }
 
     var networkProbeEnabled: Bool { result?.networkProbeEnabled ?? false }
@@ -806,7 +806,7 @@ final class SZUNETManagementModel: ObservableObject {
 
     var accountSummary: String {
         let enabledCount = [dormEnabled, teachingEnabled].filter { $0 }.count
-        return enabledCount == 0 ? "尚未启用 Provider" : "已启用 \(enabledCount) 个 Provider"
+        return enabledCount == 0 ? "尚未启用登录区域" : "已启用 \(enabledCount) 个登录区域"
     }
 
     // Use the saved configuration, not unsaved edits in the account sheet.
@@ -819,7 +819,7 @@ final class SZUNETManagementModel: ObservableObject {
     }
 
     var ownershipText: String {
-        "所有者：\(ownership?.currentOwner?.displayName ?? "无")"
+        "负责应用：\(ownership?.currentOwner?.displayName ?? "无")"
     }
     var isCurrentOwner: Bool { ownership?.isCurrentHostOwner ?? false }
     var canTakeOwnership: Bool { ownership?.canTransfer ?? false }
@@ -894,7 +894,7 @@ final class SZUNETManagementModel: ObservableObject {
     func saveProviders() async {
         guard !isWorking else { return }
         if isVisualReference {
-            recordSuccess(title: "Provider 设置已保存", detail: "视觉预览没有写入真实配置或钥匙串。")
+            recordSuccess(title: "登录区域设置已保存", detail: "视觉预览没有写入真实配置或钥匙串。")
             dormPassword = ""
             teachingPassword = ""
             return
@@ -925,8 +925,8 @@ final class SZUNETManagementModel: ObservableObject {
             dormPassword = ""
             teachingPassword = ""
             providerConfiguration = updated
-            message = "Provider 设置已保存。"
-            recordSuccess(title: "Provider 设置已保存", detail: "账号和启用状态已经更新。")
+            message = "登录区域设置已保存。"
+            recordSuccess(title: "登录区域设置已保存", detail: "账号和启用状态已经更新。")
         } catch {
             message = String(describing: error)
             recordFailure(title: "保存设置失败", detail: "配置或钥匙串没有完成更新。")
@@ -1088,14 +1088,14 @@ final class SZUNETManagementModel: ObservableObject {
     private func friendlyErrorTitle(_ code: String) -> String {
         return switch code {
         case "CRED_MISSING", "CRED_MIGRATION_REQUIRED": "校园网凭据尚未配置"
-        case "PROVIDER_DISABLED": "当前 Provider 未启用"
+        case "PROVIDER_DISABLED": "当前登录区域未启用"
         case "ENV_NON_CAMPUS": "当前不是可识别的校园网"
         case "ENV_AMBIGUOUS": "校园网环境识别冲突"
         case "ENV_PORTAL_IDENTITY_UNVERIFIED": "校园网门户尚未确认"
         case "ENV_SOURCE_ROUTE_UNVERIFIED": "校园网源路由尚未确认"
         case "AUTH_BAD_PASSWORD": "校园网账号或密码错误"
         case "NET_CAMPUS_EGRESS_UNAVAILABLE": "校园网出口暂不可用"
-        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "当前 Provider 不支持强制切换"
+        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "当前登录区域不支持强制切换"
         case "AUTH_NOT_CONFIRMED": "登录结果尚未确认"
         case "SESSION_ONLINE": "退出尚未确认"
         case "SESSION_ACCOUNT_UNVERIFIED": "校园网在线账号未核对通过"
@@ -1112,9 +1112,9 @@ final class SZUNETManagementModel: ObservableObject {
 
     private func friendlyErrorDetail(_ code: String) -> String {
         return switch code {
-        case "CRED_MISSING": "请在账号与维护中保存对应 Provider 的密码。"
+        case "CRED_MISSING": "请在账号与维护中保存对应登录区域的密码。"
         case "CRED_MIGRATION_REQUIRED": "请完成旧凭据迁移后再尝试登录。"
-        case "PROVIDER_DISABLED": "请先在账号与维护中启用对应 Provider。"
+        case "PROVIDER_DISABLED": "请先在账号与维护中启用对应登录区域。"
         case "ENV_NON_CAMPUS": "切换到宿舍区或教学区校园网络后重新检查。"
         case "ENV_AMBIGUOUS": "当前网络证据相互冲突，模块已安全停止认证。"
         case "ENV_PORTAL_IDENTITY_UNVERIFIED": "未识别到受信任的校园网门户，本次认证没有继续。"
@@ -1220,13 +1220,14 @@ enum CampusVisualTone {
     }
 }
 
-private enum CampusTheme {
+enum CampusTheme {
     static let canvas = dynamic(light: 0xF5F5F7, dark: 0x17181C)
     static let surface = dynamic(light: 0xFFFFFF, dark: 0x24262E)
     static let inset = dynamic(light: 0xEEEFF3, dark: 0x2C2E36)
     static let border = dynamic(light: 0x000000, lightAlpha: 0.08, dark: 0xFFFFFF, darkAlpha: 0.10)
-    static let accent = dynamic(light: 0x5965D8, dark: 0x9AA5FF)
-    static let success = dynamic(light: 0x20A53A, dark: 0x42D36C)
+    static let accent = dynamic(light: 0x4155C8, dark: 0x9AA5FF)
+    static let success = dynamic(light: 0x167338, dark: 0x42D36C)
+    static let filledButtonLabel = dynamic(light: 0xFFFFFF, dark: 0x10131E)
     static let warning = dynamic(light: 0xF08316, dark: 0xFFA340)
     static let error = dynamic(light: 0xD93D36, dark: 0xFF6B60)
 
@@ -1389,11 +1390,12 @@ private struct CampusFilledButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.callout.weight(.medium))
-            .foregroundStyle(.white)
+            .foregroundStyle(CampusTheme.filledButtonLabel)
             .padding(.horizontal, 14)
             .frame(minHeight: 36)
             .background(color, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .opacity(isEnabled ? (configuration.isPressed ? 0.78 : 1) : 0.45)
+            .brightness(configuration.isPressed && isEnabled ? -0.06 : 0)
+            .opacity(isEnabled ? 1 : 0.55)
     }
 }
 

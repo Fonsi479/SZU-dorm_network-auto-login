@@ -105,7 +105,7 @@ struct SZUNETEmbeddedRuntimeTests {
         )
 
         #expect(model.currentStatusTitle == "校园网已连接")
-        #expect(model.currentStatusDetail == "当前会话已通过 Provider 验证，可以正常使用。")
+        #expect(model.currentStatusDetail == "已验证当前登录状态，可以正常使用。")
         #expect(model.technicalCode == nil)
         #expect(model.statusTone == .positive)
     }
