@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import SZUNetCore
 
@@ -82,14 +83,48 @@ struct AutomaticAuthenticationPacingTests {
         #expect(await fixture.broker.readCount == 2)
     }
 
-    @Test("manual logins, network changes and mismatched confirmations keep the full interval")
-    func disconnectRetryRequiresTheSameVerifiedNetwork() async {
+    @Test("priority is checked before each extra attempt and a rejection restores normal pacing")
+    func priorityIsLocalAndRevocable() async {
+        for code in ["AUTH_DEVICE_LIMIT", "NET_TIMEOUT", "AUTH_BAD_PASSWORD"] {
+            let priority = OSAllocatedUnfairLock(initialState: true)
+            let fixture = PacingFixture(result: .init(
+                outcome: .succeeded, providerID: .dorm, sessionState: .online,
+                accountMatch: .matches, clientIP: "198.51.100.27"
+            ), prefersThisMac: { priority.withLock { $0 } })
+            defer { fixture.cleanup() }
+            #expect(await fixture.login().outcome == .succeeded)
+            fixture.clock.set(30)
+            #expect(await fixture.login().outcome == .succeeded)
+            fixture.clock.set(60)
+            priority.withLock { $0 = false }
+            #expect(await fixture.login().errorCode == "PROVIDER_BACKING_OFF")
+            priority.withLock { $0 = true }
+            await fixture.provider.setSession(.unknown)
+            #expect(await fixture.login().errorCode == "SESSION_UNKNOWN")
+            #expect(await fixture.broker.readCount == 2)
+            await fixture.provider.setSession(.offline)
+            await fixture.provider.setLoginResult(.init(
+                outcome: .failed, providerID: .dorm, errorCode: code, retryable: code == "NET_TIMEOUT"
+            ))
+            #expect(await fixture.login().errorCode == code)
+            for second in [90.0, 120, 179] {
+                fixture.clock.set(second)
+                let expected = code == "AUTH_BAD_PASSWORD" ? code : "PROVIDER_BACKING_OFF"
+                #expect(await fixture.login().errorCode == expected)
+            }
+            #expect(await fixture.provider.loginCount == 3)
+            #expect(await fixture.broker.readCount == 3)
+        }
+    }
+
+    @Test("manual logins, network changes and mismatched confirmations keep the full interval", arguments: [false, true])
+    func disconnectRetryRequiresTheSameVerifiedNetwork(priority: Bool) async {
         for scenario in ["manual", "path-change", "address-mismatch", "account-mismatch"] {
             let fixture = PacingFixture(result: .init(
                 outcome: .succeeded, providerID: .dorm, sessionState: .online,
                 accountMatch: scenario == "account-mismatch" ? .differs : .matches,
                 clientIP: scenario == "address-mismatch" ? "198.51.100.28" : "198.51.100.27"
-            ))
+            ), prefersThisMac: { priority })
             defer { fixture.cleanup() }
             #expect(await fixture.login(automatic: scenario != "manual").outcome == .succeeded)
             let generation: UInt64 = scenario == "path-change" ? 1 : 0
@@ -177,12 +212,16 @@ private struct PacingFixture: Sendable {
     let coordinator: CampusNetworkCoordinator
     let directory: URL
 
-    init(result: ProviderAuthResult? = nil, count: Int? = nil, holdLogin: Bool = false) {
+    init(
+        result: ProviderAuthResult? = nil, count: Int? = nil, holdLogin: Bool = false,
+        prefersThisMac: @escaping @Sendable () -> Bool = { false }
+    ) {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         provider = PacingProvider(result: result, count: count, holdLogin: holdLogin)
         let clock = self.clock
         coordinator = CampusNetworkCoordinator(
             providers: [provider], credentialBroker: broker, clock: { clock.now },
+            prefersThisMac: prefersThisMac,
             authenticationLockURL: directory.appendingPathComponent("authentication.lock")
         )
     }
@@ -212,7 +251,7 @@ private actor PacingProvider: NetworkAuthProvider {
     private(set) var loginCount = 0
     private var session: ProviderSessionState = .offline
     private let count: Int?
-    private let result: ProviderAuthResult
+    private var result: ProviderAuthResult
     private let holdLogin: Bool
     private var loginWaiters: [CheckedContinuation<Void, Never>] = []
     private var releaseLogin: CheckedContinuation<Void, Never>?
@@ -226,6 +265,7 @@ private actor PacingProvider: NetworkAuthProvider {
         )
     }
     func setSession(_ state: ProviderSessionState) { session = state }
+    func setLoginResult(_ result: ProviderAuthResult) { self.result = result }
     func probeEnvironment(_ context: CampusNetworkContext) async -> ProviderProbe {
         ProviderProbe(providerID: .dorm, support: .supported, confidence: .verified, sourceIP: context.sourceIP)
     }

@@ -266,7 +266,9 @@ public struct SZUNETManagementView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "info.circle")
                     .foregroundStyle(.secondary)
-                Text("教学区手动退出前会暂停自动登录；仅在本机账号与会话核对通过后发送一次退出请求。")
+                Text(model.prefersThisMac
+                    ? "手动退出会暂停自动登录。需要重连时，请重新开启自动登录。"
+                    : "教学区手动退出前会暂停自动登录。核对本机账号与会话后只发送一次退出请求。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -294,6 +296,19 @@ public struct SZUNETManagementView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .disabled(model.isWorking || !model.hasAutomationState)
+            }
+
+            Divider()
+
+            CampusSettingRow(
+                systemImage: "desktopcomputer",
+                title: "宿舍网优先重连",
+                detail: "仅限这台 Mac。连续掉线也会尝试重连，成功后至少间隔 30 秒。网关仍可断开连接。"
+            ) {
+                Toggle("宿舍网优先重连", isOn: $model.prefersThisMac)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(model.isWorking || (!model.prefersThisMac && (!model.automaticEnabled || !model.networkProbeEnabled)))
             }
 
             Divider()
@@ -620,6 +635,12 @@ final class SZUNETManagementModel: ObservableObject {
     @Published var result: SZUNETCommandResult?
     @Published var ownership: CampusAutomationOwnershipSnapshot?
     @Published var selectedProvider = SZUNETCommandProvider.auto
+    @Published var prefersThisMac = false {
+        didSet {
+            guard !isVisualReference else { return }
+            UserDefaults.standard.set(prefersThisMac, forKey: SZUNETEmbeddedConfiguration.dormPriorityKey)
+        }
+    }
     @Published var dormEnabled = true
     @Published var dormAccount = ""
     @Published var dormPassword = ""
@@ -633,6 +654,7 @@ final class SZUNETManagementModel: ObservableObject {
     init(runtime: SZUNETEmbeddedRuntime) {
         self.runtime = runtime
         isVisualReference = false
+        prefersThisMac = UserDefaults.standard.bool(forKey: SZUNETEmbeddedConfiguration.dormPriorityKey)
         credentialDisclosureText = runtime.configuration.credentialMode.sharesCredentialsWithOfficialClients
             ? "凭据保存到官方客户端共享的 macOS 钥匙串访问组。"
             : "本地构建不会与官方客户端共享凭据；密码只写入当前钥匙串范围。"

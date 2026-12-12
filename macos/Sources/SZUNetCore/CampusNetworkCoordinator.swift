@@ -64,6 +64,7 @@ public actor CampusNetworkCoordinator {
     private let credentialBroker: any CampusCredentialBroker
     private let clock: @Sendable () -> Date
     private let jitterFraction: @Sendable () -> Double
+    nonisolated let prefersThisMac: @Sendable () -> Bool
     private let operationLock: AuthenticationOperationLock
     private let operationWaitTimeout: Duration
     private var activeTask: Task<ProviderAuthResult, Never>?
@@ -79,6 +80,7 @@ public actor CampusNetworkCoordinator {
         settings: CampusCoordinatorSettings = .init(),
         clock: @escaping @Sendable () -> Date = { Date() },
         jitterFraction: @escaping @Sendable () -> Double = { 0 },
+        prefersThisMac: @escaping @Sendable () -> Bool = { false },
         authenticationLockURL: URL = AppPaths.standard.authenticationLockFile,
         operationWaitTimeout: Duration = CampusNetworkCoordinator.defaultOperationWaitTimeout
     ) {
@@ -88,6 +90,7 @@ public actor CampusNetworkCoordinator {
         self.settings = settings
         self.clock = clock
         self.jitterFraction = jitterFraction
+        self.prefersThisMac = prefersThisMac
         operationLock = AuthenticationOperationLock(url: authenticationLockURL)
         self.operationWaitTimeout = operationWaitTimeout
     }
@@ -371,6 +374,7 @@ public actor CampusNetworkCoordinator {
                 fields: [
                     "provider": id.rawValue,
                     "session": Self.sessionFacts(session),
+                    "prefer_this_mac": id == .dorm && automatic && operation == .login && prefersThisMac(),
                     "now": clock().timeIntervalSince1970,
                 ]
             )

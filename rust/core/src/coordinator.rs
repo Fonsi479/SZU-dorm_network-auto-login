@@ -24,6 +24,8 @@ struct History {
     auto_not_before: Option<f64>,
     #[serde(default)]
     disconnect_retry_at: Option<f64>,
+    #[serde(default)]
+    disconnect_retry_requires_priority: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -84,6 +86,7 @@ struct Request {
     requested: Option<String>,
     automatic: bool,
     automatic_enabled: bool,
+    prefer_this_mac: bool,
     paused: bool,
     cancelled: bool,
     providers: Vec<Provider>,
@@ -191,17 +194,22 @@ pub(crate) fn dispatch(op: &str, args: &Value) -> Result<Value, String> {
             if let Some(provider) = request.provider.as_deref() {
                 machine.history.remove(provider);
                 match &machine.state {
-                    State::Fatal { provider: active, .. }
-                    | State::BackingOff { provider: active, .. }
-                        if active == provider =>
-                    {
+                    State::Fatal {
+                        provider: active, ..
+                    }
+                    | State::BackingOff {
+                        provider: active, ..
+                    } if active == provider => {
                         machine.state = State::Idle;
                     }
                     _ => {}
                 }
             } else {
                 machine.history.clear();
-                if matches!(machine.state, State::Fatal { .. } | State::BackingOff { .. }) {
+                if matches!(
+                    machine.state,
+                    State::Fatal { .. } | State::BackingOff { .. }
+                ) {
                     machine.state = State::Idle;
                 }
             }
@@ -502,17 +510,19 @@ fn session(machine: &mut Machine, input: &Request) -> Value {
             }
         }
         if input.automatic {
-            // Only a fresh offline observation can spend the one extra attempt.
+            // Check the local preference when spending a consecutive retry so
+            // disabling priority takes effect even after a verified login.
             // A stale-session recovery or ambiguous portal result cannot use it.
             let retry_at = history.disconnect_retry_at.filter(|_| {
                 input.operation == Some(Operation::Login)
                     && confirmed_dorm_offline
+                    && (!history.disconnect_retry_requires_priority || input.prefer_this_mac)
                     && session.account_match != Some(false)
                     && session.error_code.is_none()
             });
-            let earliest = history.auto_not_before.map(|until| {
-                retry_at.map_or(until, |retry| retry.min(until))
-            });
+            let earliest = history
+                .auto_not_before
+                .map(|until| retry_at.map_or(until, |retry| retry.min(until)));
             if let Some(until) = earliest.filter(|until| now < *until) {
                 machine.state = State::BackingOff {
                     provider: provider.to_owned(),
@@ -550,12 +560,11 @@ fn credential(machine: &mut Machine, input: &Request) -> Value {
     if let Some(now) = input.now {
         let history = machine.history.entry(provider.to_owned()).or_default();
         // Consume before opening credentials, even if this operation is cancelled.
-        // A retry inside the ordinary interval cannot grant another short retry.
         history.disconnect_retry_at = None;
-        can_arm_disconnect_retry = provider == "dorm"
-            && input.automatic
-            && input.operation == Some(Operation::Login)
-            && history.auto_not_before.is_none_or(|until| now >= until);
+        history.disconnect_retry_requires_priority =
+            history.auto_not_before.is_some_and(|until| now < until);
+        can_arm_disconnect_retry =
+            provider == "dorm" && input.automatic && input.operation == Some(Operation::Login);
         let next = now + MIN_AUTO_AUTH_INTERVAL;
         history.auto_not_before = Some(
             history
@@ -732,6 +741,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleared["machine"]["state"]["kind"], "idle");
-        assert!(cleared["machine"]["history"].as_object().unwrap().is_empty());
+        assert!(cleared["machine"]["history"]
+            .as_object()
+            .unwrap()
+            .is_empty());
     }
 }

@@ -203,6 +203,7 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
             controller: try CampusProductRuntime.make(
                 paths: paths,
                 credentialAccessMode: configuration.credentialMode,
+                prefersThisMac: { UserDefaults.standard.bool(forKey: SZUNETEmbeddedConfiguration.dormPriorityKey) },
                 automaticCredentialAuthorization: {
                     (try? await stateStore.verifyOwnership(hostID: configuration.hostID)) == true
                         && SZUNETAutomaticAuthenticationGate.isEligible()
@@ -288,8 +289,7 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         await controller.forceLogin(requestedProvider: requestedProvider)
     }
 
-    /// Executes a Provider logout through Core. A Teaching request pauses
-    /// automatic recovery and requires verified account/source/session evidence.
+    /// Teaching and priority Dorm logouts pause automatic recovery first.
     public func logout(providerID: CampusProviderID) async -> ProviderAuthResult {
         await controller.logout(providerID: providerID)
     }

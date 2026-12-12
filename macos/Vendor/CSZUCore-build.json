@@ -13,7 +13,7 @@
     "rust/core/include/szu_core.h": "62a980ce4d4b60e855903efd72e594cab6074d68734b16a649d81ba9dc4c8f33",
     "rust/core/src/cli.rs": "ff61542153060d7d73b2040f9b61e6fbf56190c7986486f34c63d281c6d14f46",
     "rust/core/src/config.rs": "64fbc2f213e2ac9536508975d73c981d7044444b6e20b6bc25fab75a23860e10",
-    "rust/core/src/coordinator.rs": "ae1668a2e2b93dccd392f0fa82f307ee8e45a8400eca9ef181aec862f9d85b6b",
+    "rust/core/src/coordinator.rs": "ac7bdeb89cf526de860fc3227a71a0ee361803ad8dcfe29311d57655a7583531",
     "rust/core/src/dorm/portal.rs": "4cb0da5f0b1b4adfab401bbc7c61c028ac2267a32bd3cff60c77e9a65e64c1c9",
     "rust/core/src/dorm/session.rs": "482140d638bfcb9d5e7a6d49406b28de8c07661c1ad818c6093c2bd87984c389",
     "rust/core/src/dorm.rs": "56d415b15dbd36e59d1424f843a98215393be9544a3803ae962b7f0249a5d861",
@@ -30,6 +30,6 @@
     "Info.plist": "f824d8d26f328e23ea6238a8da47c2d8c2e99699c770b4b12e6108c6c090006a",
     "macos-arm64_x86_64/Headers/module.modulemap": "ec84e1c99110f5a8226712342f2933953e84cda7de0b737ddbd98f30b7febb2e",
     "macos-arm64_x86_64/Headers/szu_core.h": "62a980ce4d4b60e855903efd72e594cab6074d68734b16a649d81ba9dc4c8f33",
-    "macos-arm64_x86_64/libszu_core.a": "e6ec5ce3be6b4612525f451cad3bebc0231be2f8f0a88447b8be049a58d5d2bf"
+    "macos-arm64_x86_64/libszu_core.a": "6dae0badfab82ca9f88fa73e642fe23f5fc91482ee54234d327f7760651efa19"
   }
 }

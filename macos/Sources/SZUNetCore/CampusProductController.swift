@@ -149,6 +149,10 @@ public actor CampusProductController {
             configuration: configuration
         )
         latestDetection = detection
+        // A manual logout can pause recovery while network detection is suspended.
+        if automatic, pauseStore.isPaused {
+            return .blocked(.dorm, "PROVIDER_DISABLED")
+        }
         guard detection.category == .dorm || detection.category == .teaching else {
             let code = detection.category == .ambiguous ? "ENV_AMBIGUOUS" : "ENV_NON_CAMPUS"
             let result = ProviderAuthResult.blocked(.dorm, code)
@@ -258,7 +262,7 @@ public actor CampusProductController {
     }
 
     public func logout(providerID: CampusProviderID) async -> ProviderAuthResult {
-        if providerID == .teaching {
+        if providerID == .teaching || coordinator.prefersThisMac() {
             do {
                 try pauseStore.pause()
             } catch {
@@ -395,6 +399,7 @@ public enum CampusProductRuntime {
     public static func make(
         paths: AppPaths = .standard,
         credentialAccessMode: CampusCredentialAccessMode = .local,
+        prefersThisMac: @escaping @Sendable () -> Bool = { false },
         automaticCredentialAuthorization: (@Sendable () async -> Bool)? = nil
     ) throws -> CampusProductController {
         let configurationStore = ConfigurationStore(paths: paths)
@@ -415,6 +420,7 @@ public enum CampusProductRuntime {
             providers: [dorm, teaching],
             credentialBroker: broker,
             settings: settings.coordinatorSettings,
+            prefersThisMac: prefersThisMac,
             authenticationLockURL: paths.authenticationLockFile
         )
         let detector = CampusEnvironmentDetector(

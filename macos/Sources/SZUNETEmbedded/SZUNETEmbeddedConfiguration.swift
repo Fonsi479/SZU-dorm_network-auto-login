@@ -2,6 +2,9 @@ import Foundation
 import SZUNetCore
 
 public struct SZUNETEmbeddedConfiguration: Equatable, Sendable {
+    // Local to the host app, never copied into the shared account configuration.
+    static let dormPriorityKey = "SZUNET.preferThisMacForDormRecovery"
+
     public var hostID: String
     public var displayName: String
     public var bundleIdentifier: String

@@ -108,6 +108,75 @@ struct LoopbackDormEndToEndTests {
         #expect(await broker.readCount == 3)
     }
 
+    @Test("priority Mac recovers from six evictions, respects the interval, and stays offline after logout")
+    func priorityDormRecovery() async throws {
+        let server = try LoopbackDormPortalServer(
+            expectedUsername: "synthetic-student", expectedPassword: "synthetic-password",
+            clientIP: "127.0.0.1", initiallyOnline: true
+        )
+        defer { server.stop() }
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let broker = MutableCredentialBroker(password: "synthetic-password")
+        let clock = PacingClock()
+        let controller = try makeController(
+            root: root, port: server.port, broker: broker, clock: { clock.now }, prefersThisMac: { true }
+        )
+        for index in 0..<6 {
+            #expect(await controller.recoverAutomatically().errorCode == "SESSION_ONLINE")
+            server.evictClient()
+            let next = Double(index * 30)
+            if index > 0 {
+                clock.set(next - 1)
+                #expect(await controller.recoverAutomatically().errorCode == "PROVIDER_BACKING_OFF")
+                #expect(await broker.readCount == index)
+                #expect(server.loginRequests == index)
+            }
+            clock.set(next)
+            let result = await controller.recoverAutomatically()
+            #expect(result.outcome == .succeeded)
+            #expect(result.accountMatch == .matches)
+            #expect(result.clientIP == "127.0.0.1")
+            #expect(server.isOnline)
+            #expect(server.loginRequests == index + 1)
+        }
+        #expect(await controller.logout(providerID: .dorm).outcome == .succeeded)
+        clock.set(350)
+        #expect(await controller.recoverAutomatically().errorCode == "PROVIDER_DISABLED")
+        #expect(!server.isOnline)
+        #expect(server.loginRequests == 6)
+        #expect(await broker.readCount == 6)
+        try await controller.resume()
+        #expect(await controller.recoverAutomatically().outcome == .succeeded)
+        #expect(server.loginRequests == 7)
+    }
+
+    @Test("pausing priority recovery during detection prevents the pending login")
+    func pauseDuringDetection() async throws {
+        let server = try LoopbackDormPortalServer(
+            expectedUsername: "synthetic-student", expectedPassword: "synthetic-password",
+            clientIP: "127.0.0.1", initiallyOnline: false
+        )
+        defer { server.stop() }
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let broker = MutableCredentialBroker(password: "synthetic-password")
+        let controller = try makeController(
+            root: root, port: server.port, broker: broker, prefersThisMac: { true },
+            onDetect: {
+                do {
+                    try PauseStore(fileURL: root.appendingPathComponent("pause.json"),
+                                   lockFileURL: root.appendingPathComponent("pause.lock")).pause()
+                } catch {
+                    Issue.record(error)
+                }
+            }
+        )
+        #expect(await controller.recoverAutomatically().errorCode == "PROVIDER_DISABLED")
+        #expect(await broker.readCount == 0)
+        #expect(server.loginRequests == 0)
+    }
+
     @Test("stale online session with unavailable direct egress recovers over real loopback HTTP")
     func staleOnlineSessionRecoversAutomatically() async throws {
         let server = try LoopbackDormPortalServer(
@@ -228,7 +297,9 @@ struct LoopbackDormEndToEndTests {
         port: UInt16,
         broker: MutableCredentialBroker,
         directEgressAvailable: Bool = true,
-        clock: @escaping @Sendable () -> Date = { Date() }
+        clock: @escaping @Sendable () -> Date = { Date() },
+        prefersThisMac: @escaping @Sendable () -> Bool = { false },
+        onDetect: @escaping @Sendable () -> Void = {}
     ) throws -> CampusProductController {
         var legacy = AppConfiguration.default
         legacy.user.username = "synthetic-student"
@@ -268,10 +339,11 @@ struct LoopbackDormEndToEndTests {
             credentialBroker: broker,
             settings: productConfig.coordinatorSettings,
             clock: clock,
+            prefersThisMac: prefersThisMac,
             authenticationLockURL: root.appendingPathComponent("auth.lock")
         )
         return CampusProductController(
-            detector: LoopbackDormDetector(),
+            detector: LoopbackDormDetector(onDetect: onDetect),
             coordinator: coordinator,
             settingsStore: store,
             pauseStore: pauseStore,
@@ -288,11 +360,14 @@ struct LoopbackDormEndToEndTests {
 }
 
 private struct LoopbackDormDetector: CampusEnvironmentDetecting {
+    let onDetect: @Sendable () -> Void
+
     func detect(
         generation: UInt64,
         configuration: CampusProductConfiguration
     ) async -> CampusDetection {
-        CampusDetection(
+        onDetect()
+        return CampusDetection(
             category: .dorm,
             context: CampusNetworkContext(
                 generation: generation,
