@@ -21,37 +21,33 @@ fi
 
 python3 scripts/prepare_macos_rust.py --check
 echo "正在编译原生 Swift macOS 应用…"
-ARCH_FLAGS=(--arch arm64 --arch x86_64)
-# Swift 6.3 can omit the XCFramework search path when linking multi-arch module objects.
-RUST_LIB_DIR="${PACKAGE_ROOT}/macos/Vendor/CSZUCore.xcframework/macos-arm64_x86_64"
-swift build --package-path "${PACKAGE_ROOT}" --configuration release \
-  --disable-automatic-resolution "${ARCH_FLAGS[@]}" \
-  -Xlinker "-L${RUST_LIB_DIR}" -Xswiftc -warnings-as-errors --product SZUDormLogin
-swift build --package-path "${PACKAGE_ROOT}" --configuration release \
-  --disable-automatic-resolution "${ARCH_FLAGS[@]}" \
-  -Xlinker "-L${RUST_LIB_DIR}" -Xswiftc -warnings-as-errors --product szu-campus-netctl
-BIN_DIR="$(swift build --package-path "${PACKAGE_ROOT}" --configuration release \
-  --disable-automatic-resolution "${ARCH_FLAGS[@]}" --show-bin-path)"
-SOURCE_EXECUTABLE="${BIN_DIR}/SZUDormLogin"
-SOURCE_CLI="${BIN_DIR}/szu-campus-netctl"
-
-if [[ ! -x "${SOURCE_EXECUTABLE}" ]]; then
-  echo "Swift 编译完成，但找不到可执行文件：${SOURCE_EXECUTABLE}" >&2
-  exit 1
-fi
-if [[ ! -x "${SOURCE_CLI}" ]]; then
-  echo "Swift 编译完成，但找不到 JSON CLI：${SOURCE_CLI}" >&2
-  exit 1
-fi
+# Swift 6.3's multi-arch backend loses the Rust XCFramework while linking
+# intermediate module objects. Let SwiftPM resolve it separately for each target.
+APP_SLICES=()
+CLI_SLICES=()
 for arch in arm64 x86_64; do
-  lipo "${SOURCE_EXECUTABLE}" -verify_arch "${arch}"
-  lipo "${SOURCE_CLI}" -verify_arch "${arch}"
+  BUILD_FLAGS=(--package-path "${PACKAGE_ROOT}" --configuration release
+    --build-system native --disable-automatic-resolution --triple "${arch}-apple-macosx13.0"
+    -Xswiftc -warnings-as-errors)
+  swift build "${BUILD_FLAGS[@]}" --product SZUDormLogin
+  swift build "${BUILD_FLAGS[@]}" --product szu-campus-netctl
+  BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
+  for product in SZUDormLogin szu-campus-netctl; do
+    [[ -x "${BIN_DIR}/${product}" ]] || { echo "找不到 ${arch} 可执行文件：${BIN_DIR}/${product}" >&2; exit 1; }
+    lipo "${BIN_DIR}/${product}" -verify_arch "${arch}"
+  done
+  APP_SLICES+=("${BIN_DIR}/SZUDormLogin")
+  CLI_SLICES+=("${BIN_DIR}/szu-campus-netctl")
 done
 
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources"
-cp "${SOURCE_EXECUTABLE}" "${CONTENTS}/MacOS/${APP_NAME}"
-cp "${SOURCE_CLI}" "${CONTENTS}/MacOS/szu-campus-netctl"
+lipo -create "${APP_SLICES[@]}" -output "${CONTENTS}/MacOS/${APP_NAME}"
+lipo -create "${CLI_SLICES[@]}" -output "${CONTENTS}/MacOS/szu-campus-netctl"
+for arch in arm64 x86_64; do
+  lipo "${CONTENTS}/MacOS/${APP_NAME}" -verify_arch "${arch}"
+  lipo "${CONTENTS}/MacOS/szu-campus-netctl" -verify_arch "${arch}"
+done
 cp "${PROJECT_ROOT}/macos/Resources/Info.plist" "${CONTENTS}/Info.plist"
 cp "${PROJECT_ROOT}/config.example.json" "${CONTENTS}/Resources/config.example.json"
 cp "${PROJECT_ROOT}/campus-providers.example.json" \
