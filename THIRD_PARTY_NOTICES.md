@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-The project itself is licensed under the MIT License in `LICENSE`.
+The project itself is licensed under the MIT + NO CLAUDE License (MITNC-1.0) in `LICENSE`.
 
 ## SRun protocol fact cross-check
 

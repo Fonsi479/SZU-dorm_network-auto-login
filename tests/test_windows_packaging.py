@@ -103,11 +103,14 @@ class WindowsPackagingTests(unittest.TestCase):
                 "charset-normalizer==3.5.1 " + continuation
                 + "    --hash=sha256:" + "a" * 64 + "\n"
             )
+            (root / "LICENSE").write_text("Test license", encoding="utf-8")
             with mock.patch("scripts.generate_sbom.cargo_packages", side_effect=[
                 [("encoding_rs", "0.8.44", "BSD-3-Clause")],
                 [("webview2-com", "0.1.0", "MIT")],
             ]) as cargo:
                 payload = generate(root, "windows", windows_architecture="arm64")
+            self.assertEqual(payload["packages"][0]["licenseDeclared"], "LicenseRef-MITNC-1.0")
+            self.assertEqual(payload["hasExtractedLicensingInfos"][0]["extractedText"], "Test license")
         self.assertEqual(cargo.call_args_list, [
             mock.call(root, "aarch64-pc-windows-msvc"),
             mock.call(root, "aarch64-pc-windows-msvc", crate="windows-webview"),

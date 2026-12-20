@@ -199,9 +199,9 @@ docs/                          架构、验收、适配、迁移和发行说明
 
 v2 不再创建长期 `macos-v2` / `windows-v2` 源码分支；平台边界由构建目录、Tag 和 Release 资产保证。历史 Tag 不删除、不重写。
 
-## 开源与第三方事实
+## 许可与第三方说明
 
-项目采用 [MIT License](LICENSE)。SRun 实现为 clean-room 实现；公开 MIT 项目只用于协议事实和黑盒向量交叉验证，没有复制第三方实现源码。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)。SRun 实现为 clean-room 实现；公开 MIT 项目只用于协议事实和黑盒向量交叉验证，没有复制第三方实现源码。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 历史 Dorm 参考：
 

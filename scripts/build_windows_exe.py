@@ -133,7 +133,7 @@ def _write_version_info(
          StringStruct('FileDescription', '{file_description}'),
          StringStruct('FileVersion', '{version}'),
          StringStruct('InternalName', '{internal_name}'),
-         StringStruct('LegalCopyright', 'MIT License'),
+         StringStruct('LegalCopyright', 'MIT + NO CLAUDE License (MITNC-1.0)'),
          StringStruct('OriginalFilename', '{original_filename}'),
          StringStruct('ProductName', 'SZU Campus Network'),
          StringStruct('ProductVersion', '{version}')])

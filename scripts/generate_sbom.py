@@ -183,8 +183,8 @@ def generate(
             "versionInfo": PROJECT_VERSION,
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": False,
-            "licenseConcluded": "MIT",
-            "licenseDeclared": "MIT",
+            "licenseConcluded": "LicenseRef-MITNC-1.0",
+            "licenseDeclared": "LicenseRef-MITNC-1.0",
             "supplier": "Person: Fonsi479",
         }
     ]
@@ -210,6 +210,10 @@ def generate(
         "name": f"SZU-Campus-Network-{variant}-{PROJECT_VERSION}",
         "documentNamespace": f"https://local.invalid/spdx/{namespace_hash}",
         "creationInfo": {"created": created_timestamp(), "creators": ["Tool: scripts/generate_sbom.py"]},
+        "hasExtractedLicensingInfos": [{
+            "licenseId": "LicenseRef-MITNC-1.0",
+            "extractedText": (root / "LICENSE").read_text(encoding="utf-8"),
+        }],
         "packages": packages,
         "relationships": relationships,
         "annotations": [
