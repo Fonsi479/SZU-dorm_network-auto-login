@@ -76,17 +76,30 @@ test('online account is skipped; other account is preserved', async () => {
     assert.equal(io.calls.length, 1);
   }
 });
-test('contradictory session and known device limit stop authentication', async () => {
+test('a local record contradicts offline status even in a partial or full list', async () => {
   const lib = await load();
   const row = address => ({user_account: 'fixture-user', online_ip: address});
-  const cases = [
-    [{list: [row(input.ip)]}, 'unknown'],
-    [{list: [row('172.20.1.3'), row('172.20.1.4'), row('172.20.1.5')]}, 'limit'],
-  ];
-  for (const [value, code] of cases) {
-    const io = harness([offline, value]);
-    assert.equal((await lib.run(input, io)).code, code);
-    assert.equal(io.calls.some(c => c.operation === 'login'), false);
+  for (const list of [[row(input.ip)], [null, {}, row(input.ip)], [row('172.20.1.3'), row('172.20.1.4'), row(input.ip)]]) {
+    const io = harness([offline, {list}]);
+    assert.match((await lib.run(input, io)).detail, /SESSION_CONFLICT/);
+    assert.deepEqual(io.calls.map(c => c.operation), ['status', 'list']);
+  }
+});
+test('a full list allows just one ordinary login and never triggers priority retries', async () => {
+  const lib = await load();
+  for (const size of [3, 4]) {
+    const list = Array.from({length: size}, (_, i) => ({user_account: 'fixture-user', online_ip: '172.20.1.' + (i + 3)}));
+    const diagnostic = harness([offline, {list}, offline]);
+    assert.equal((await lib.run(input, diagnostic, true)).code, 'ready');
+    assert.deepEqual(diagnostic.calls.map(c => c.operation), ['status', 'list', 'status']);
+    for (const accepted of [true, false]) {
+      const io = harness([offline, {list}, offline, {result: accepted}, online]);
+      assert.equal((await lib.run(input, io)).code, accepted ? 'success' : 'failed');
+      const expected = ['status', 'list', 'status', 'login'];
+      if (accepted) expected.push('status');
+      assert.deepEqual(io.calls.map(c => c.operation), expected);
+      assert.deepEqual(Object.keys(io.calls[3].query).sort(), ['callback','login_method','user_account','user_password','wlan_user_ip']);
+    }
   }
 });
 test('changed IP or session before login stops authentication', async () => {
@@ -116,13 +129,12 @@ test('password rejection stops without retries', async () => {
   assert.equal((await lib.run(input, io)).code, 'failed');
   assert.equal(io.calls.length, 4);
 });
-test('device identity deduplication preserves mac-backed IPs', async () => {
+test('only the local account and IP identify a conflicting record', async () => {
   const lib = await load();
-  const value = lib.devices({list: [
-    {user_account: 'fixture-user', online_ip: '172.20.2.3', online_mac: '12:34:56:78:9a:bc'},
-    {user_account: ',1,fixture-user', online_ip: '172.20.2.3'},
-  ]}, 'fixture-user', input.ip);
-  assert.equal(value.count, 1);
+  const list = [{user_account: 'fixture-user', online_ip: '172.20.2.3'}, {user_account: 'other', online_ip: input.ip}];
+  assert.equal(lib.localRecordPresent({list}, 'fixture-user', input.ip), false);
+  list.push({user_account: ',1,fixture-user', online_ip: input.ip});
+  assert.equal(lib.localRecordPresent({list}, 'fixture-user', input.ip), true);
 });
 test('JSONP parsing never executes response code', async () => {
   const lib = await load();
@@ -176,12 +188,12 @@ test('diagnostic reaches final gate without sending credentials or authenticatio
   assert.equal(evidence.includes('fixture-user'), false);
   assert.equal(evidence.includes(input.ip), false);
 });
-test('diagnostic distinguishes missing portal IP, wrong Wi-Fi and unavailable device count', async () => {
+test('diagnostic distinguishes missing portal IP, wrong Wi-Fi and unavailable list', async () => {
   const lib = await load();
   const cases = [
     [input, [{result: 0}], 'PORTAL_IP_MISSING'],
     [{...input, ssid: 'different'}, [], 'SSID_MISMATCH'],
-    [input, [offline, {}, offline], 'DEVICE_COUNT_UNAVAILABLE'],
+    [input, [offline, {}, offline], 'DEVICE_LIST_UNAVAILABLE'],
   ];
   for (const [value, responses, reason] of cases) {
     const io = harness(responses);
@@ -228,7 +240,7 @@ test('an unavailable authentication gate sends no login request', async () => {
   assert.equal(JSON.stringify(value).includes('sensitive'), false);
   assert.equal(io.calls.some(call => call.operation === 'login'), false);
 });
-test('missing device count never bypasses final source and session checks', async () => {
+test('missing list never bypasses final source and session checks', async () => {
   const lib = await load();
   for (const changed of [{}, online, {...offline, ss5: '172.20.1.99', v46ip: ''}]) {
     const io = harness([offline, {}, changed]);

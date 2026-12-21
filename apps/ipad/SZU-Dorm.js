@@ -17,7 +17,6 @@ const SZUDorm = (() => {
     unknown: "校园网状态未能确认，未继续登录。",
     other: "当前会话属于其他账号，未更换登录。",
     online: "当前设备已登录校园网。",
-    limit: "在线设备数量已达上限，未替换其他设备。",
     failed: "认证未成功，请在官方页面检查账号或密码。",
     unverified: "已尝试登录，但尚未确认当前设备在线。请稍后手动检查。",
     success: "已确认当前设备登录校园网。",
@@ -57,27 +56,18 @@ const SZUDorm = (() => {
       ip: ip(value.v46ip || value.ss5 || value.v4ip || value.olip),
     };
   }
-  function devices(value, username, sourceIP) {
+  function localRecordPresent(value, username, sourceIP) {
     if (!Array.isArray(value.list)) return null;
-    const identities = new Set(), macIPs = new Set(), fallbackIPs = [];
-    let exact = false;
+    let complete = true;
     for (const row of value.list) {
-      if (!row || typeof row !== "object") return null;
-      const owner = account(row.user_account || row.username);
-      if (!owner) return null;
+      const owner = row && account(row.user_account || row.username);
+      if (!owner) { complete = false; continue; }
       if (owner !== username) continue;
       const address = ip(row.online_ip);
-      if (address === sourceIP) exact = true;
-      const mac = text(row.online_mac).replace(/[:-]/g, "").toLowerCase();
-      if (/^[0-9a-f]{12}$/.test(mac) && !["000000000000", "111111111111"].includes(mac)) {
-        identities.add("mac:" + mac);
-        if (address) macIPs.add(address);
-      } else if (address && address !== "0.0.0.0") {
-        fallbackIPs.push(address);
-      } else return null;
+      if (address === sourceIP) return true;
+      if (!address || address === "0.0.0.0") complete = false;
     }
-    for (const address of fallbackIPs) if (!macIPs.has(address)) identities.add("ip:" + address);
-    return {count: identities.size, exact};
+    return complete ? false : null;
   }
   function claimLoginWindow(files, now = Date.now()) {
     const directory = files.libraryDirectory();
@@ -123,22 +113,18 @@ const SZUDorm = (() => {
       const username = account(credentials.username);
       if (before.online) return result(before.account === username ? "online" : "other");
       stage = "查询在线设备清单";
-      let list = null;
-      try { list = devices(await io.get("list", {callback: "dr9999"}), username, sourceIP); }
+      let localRecord = null;
+      try { localRecord = localRecordPresent(await io.get("list", {callback: "dr9999"}), username, sourceIP); }
       catch (_) { /* Offline portals may not expose the account-wide list. */ }
-      if (list && list.exact) return result("unknown", "SESSION_CONFLICT：状态显示离线，但设备清单仍包含当前设备。");
-      if (list && list.count >= 3) return result("limit");
+      if (localRecord) return result("unknown", "SESSION_CONFLICT：状态显示离线，但设备清单仍包含当前设备。");
       // Re-read the source identity just before authentication. Scriptable cannot
       // bind a socket to Wi-Fi: this is a prototype, not desktop route parity.
       stage = "登录前再次查询状态";
       const latest = status(await io.get("status", {callback: "dr1002"}));
       if (latest.ip !== sourceIP || latest.online !== false) return result("unknown", "STATE_CHANGED：两次检查的网络身份或会话状态发生变化。");
-      // Match desktop definitive-offline recovery: an unavailable device count
-      // stays unknown, but cannot make normal login impossible while logged out.
-      // Known limits still block. Never send a device-replacement request.
-      if (diagnostic) return result("ready", list
+      if (diagnostic) return result("ready", localRecord !== null
         ? "PRECHECK_PASSED：已到达登录前最后一步；诊断在此停止。"
-        : "DEVICE_COUNT_UNAVAILABLE：两次确认本机离线，设备数量不可读；可尝试一次普通登录，诊断在此停止。");
+        : "DEVICE_LIST_UNAVAILABLE：设备清单不可读。已两次确认本机离线，可尝试一次普通登录。");
       stage = "限制重复认证";
       if (typeof io.claimLogin !== "function") return result("unknown", "AUTH_GATE_UNAVAILABLE：无法确认重复登录门控。");
       try {
@@ -236,7 +222,7 @@ const SZUDorm = (() => {
     }
     return shortcutOutput;
   }
-  return {run, parse, devices, claimLoginWindow, transport, main};
+  return {run, parse, localRecordPresent, claimLoginWindow, transport, main};
 })();
 
 // Node imports only the pure protocol functions; no requests occur on import.
