@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 2.0.0-beta.2 - 2026-12-21
+
+### Dorm login and recovery
+
+- macOS, Windows and iPad now allow an ordinary login when the local device is offline, even if the portal lists three or more devices. Server policy still applies.
+- macOS and Windows prioritize this computer after a verified automatic login. If it goes offline again on the same network, the next check can retry after 30 seconds. macOS keeps an existing opt-out.
+- Windows no longer prompts for a second login after a device-limit rejection. The iPad shortcut makes at most one attempt per trigger. Reimport the updated shortcut to use this change.
 
 ### Windows 2.0.0-beta.2
 

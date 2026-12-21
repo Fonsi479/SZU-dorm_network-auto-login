@@ -18,12 +18,13 @@ All unchecked items are `PENDING_CAMPUS_VALIDATION`. Use a dedicated test window
 - [ ] After explicit enablement and credential save, one manual login performs one Challenge and one login request.
 - [ ] Login ACK is accepted only after matching online status confirmation.
 - [ ] Already-online status performs no credential read and no repeat login.
-- [ ] Bad-password/device-limit/product-suffix errors enter fatal fuse without looping.
+- [ ] Bad-password and product-suffix errors enter the fatal fuse.
 - [ ] Teaching logout remains disabled and sends no request.
 
 ## Dorm area
 
 - [ ] Existing gateway/source-IP gate still selects Dorm only.
+- [ ] Full occupancy allows a normal offline login. A server device-limit rejection ends the attempt without a second request.
 - [ ] Existing offline login, online no-op and verified logout behavior match the baseline.
 - [ ] Teaching sends no request when Dorm is the unique verified Provider.
 

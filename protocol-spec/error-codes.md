@@ -26,9 +26,9 @@
 | `AUTH_BAD_PASSWORD` | 密码错误 | 否 |
 | `AUTH_ACCOUNT_NOT_FOUND` | 账号不存在 | 否 |
 | `AUTH_IP_ALREADY_ONLINE` | IP 已在线 | 先查状态，不盲重试 |
-| `AUTH_DEVICE_LIMIT` | 门户或旧客户端报告达到设备上限。macOS 宿舍网仅展示门户记录的设备数。 | 否 |
-| `AUTH_DEVICE_COUNT_UNKNOWN` | 旧客户端无法获得设备清单。当前 macOS 宿舍网将数量显示为未知，登录依据本机会话。 | 否 |
-| `AUTH_DEVICE_REPLACEMENT_UNSUPPORTED` | 强制切换仅支持 Dorm，Teaching 或其他环境拒绝 | 否 |
+| `AUTH_DEVICE_LIMIT` | 门户或旧客户端报告达到设备上限。桌面端仅展示设备数，服务器拒绝后不立即重试。 | 否 |
+| `AUTH_DEVICE_COUNT_UNKNOWN` | 旧客户端无法获得设备清单。当前桌面端宿舍网将数量显示为未知，登录依据本机会话。 | 否 |
+| `AUTH_DEVICE_REPLACEMENT_UNSUPPORTED` | 旧版命令仅兼容宿舍区手动登录 | 否 |
 | `AUTH_ACCOUNT_BLOCKED` | 欠费/产品不可用/账号限制 | 否 |
 | `AUTH_PRODUCT_SUFFIX_INVALID` | 产品后缀错误 | 否 |
 | `AUTH_SERVER_RATE_LIMIT` | 服务端限流 | 长退避 |

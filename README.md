@@ -6,11 +6,11 @@
 
 ## 下载与版本
 
-当前分支的 macOS 和 Windows 候选版本均为 `2.0.0-beta.2`。GitHub 自动生成的 `Source code` 包含完整双平台源码；普通用户应下载与系统对应的 ZIP，而不是源码包。
+macOS 和 Windows 最新测试版均为 `2.0.0-beta.2`。GitHub 自动生成的 `Source code` 包含完整双平台源码；普通用户应下载与系统对应的 ZIP，而不是源码包。
 
 | 版本线 | macOS | Windows | 状态 |
 |---|---|---|---|
-| 2.0 Beta 2 | `macos-v2.0.0-beta.2`（待发布） | `windows-v2.0.0-beta.2`（本地候选） | macOS 嵌入式运行时、Windows TypeScript 界面 |
+| 2.0 Beta 2 | [`macos-v2.0.0-beta.2`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.2) | [`windows-v2.0.0-beta.2`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.2) | macOS 嵌入式运行时、Windows TypeScript 界面 |
 | 2.0 Beta 1 | [`macos-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.1) | [`windows-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.1) | 历史候选 |
 | 1.x Legacy | [`macos-v1.1.0`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v1.1.0) | [`windows-v1.0.0`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v1.0.0) | Dorm-only 历史归档，不含 v2 安全修复 |
 
@@ -18,10 +18,16 @@ macOS 与 Windows 始终使用独立 Tag、Release 和资产，但 v2 源码统�
 
 注意：历史 `macos-v1.1.0` 实际是 Python/rumps 版本，不是当前 Swift App；它只为回滚与迁移保留。
 
+## 宿舍网重连
+
+- Mac、Windows 和 [iPad 快捷指令](apps/ipad/README.md) 在确认本机离线后，即使已显示 3 台在线或无法获取设备数，也可以尝试普通登录。校园网服务器决定是否接受，满额时可能让其他设备下线。客户端不会主动选择、注销或解绑其他设备。
+- Mac 和 Windows 默认优先恢复本机连接。自动登录成功并核实账号和本机 IP 后，如果在同一网络再次掉线，最早 30 秒后可在下一次检查时重连。macOS 保留已保存的“宿舍网优先重连”设置。服务器拒绝登录时不会立即重试。
+- iPad 每次触发最多尝试一次登录，不参与连续重连。旧快捷指令内嵌旧脚本，需要重新导入新版。
+
 ## 安全原则
 
 - `nonCampus`、`ambiguous`、`unknown`、Provider 关闭或会话状态未知时，读取凭据和认证请求均为 0。
-- 普通登录执行相同的环境、Portal 身份、源路由和明确离线门控；Portal 假在线恢复还必须满足直连出口失败、本机精确记录缺失且设备数小于 3，手动按钮不是绕过入口。
+- 桌面端普通登录须验证网络环境、Portal 身份、源路由和本机离线状态。自动恢复 Portal 假在线时，还须确认直连出口失败、清单缺少本机精确记录且账号无冲突。
 - macOS 使用 Keychain，Windows 使用 Credential Manager；配置、CLI、进程参数、日志和诊断中不保存密码。
 - 认证请求绑定目标路由选出的源 IP；SRun 使用 HTTPS 默认 TLS 校验、固定 Portal 主机、禁用系统代理继承和跨主机重定向。
 - 任意时刻最多一个认证操作。网络 generation 改变、暂停或退出会取消旧任务，旧结果不得继续发送后续请求。

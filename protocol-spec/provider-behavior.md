@@ -35,6 +35,7 @@ not describe a live-campus acceptance result.
 
 - One coordinator serializes both Providers and cancels the old generation.
 - Retryable failures use independent 2/5/10/15 minute Provider backoff with at
-  most 15 percent jitter. Credential, account, product, device, and TLS failures
-  enter a Provider-specific fatal state.
+  most 15 percent jitter. Credential, account, product and TLS failures enter a
+  Provider-specific fatal state. Device occupancy never blocks a local login.
+  A server device-limit rejection ends the attempt without an immediate retry.
 - Providers return retryability and never create recursive retry loops.

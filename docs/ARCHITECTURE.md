@@ -18,7 +18,9 @@ The Coordinator is the only Provider decision owner and authentication scheduler
 
 Dorm and Teaching have separate enablement, account labels and credential references. Status probes are credential-free. Exactly one Provider must be verified before a credential is opened; two verified Providers are an ambiguous environment and fail closed.
 
-Dorm automatic recovery runs every 30 seconds and on network-path changes. A Portal-online result is checked through a source-bound session with ambient proxies disabled. Only a failed direct egress probe plus `exactOnlineRecordPresent=false` and a known device count below 3 permits one ordinary login; existing, full, or unknown records remain credential-free.
+Dorm recovery checks the local session on a timer and on network changes. A stale Portal-online result requires a failed source-bound, proxy-free egress probe, `exactOnlineRecordPresent=false` and no account conflict before an ordinary login. Aggregate occupancy is display-only. The iPad shortcut also ignores occupancy and submits at most one login per invocation.
+
+On macOS and Windows, a verified automatic Dorm login can permit another attempt after 30 seconds if the computer goes offline again on the same network. Consecutive early retries require desktop priority, enabled by default. An existing macOS opt-out is preserved. A rejected login cannot grant an early retry.
 
 `SZUNETEmbedded` is the public in-process owner surface for macOS hosts; it composes Core, shared state, ownership, credential mode and management UI without importing private host code. MacManager and the standalone App use different lifecycle shells around that same runtime. `SZUNETFeature` stays transport-neutral and retains the JSON CLI client without depending on `SZUNetCore`.
 
