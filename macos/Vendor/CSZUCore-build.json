@@ -9,7 +9,7 @@
   ],
   "sources": {
     "rust/core/Cargo.lock": "3793ea703696017e336656093f824ac1fa952383b95b470be7964c7900c68f1a",
-    "rust/core/Cargo.toml": "894f688dc17c4e415593df3fe6d24b0727fe1ea9f401cbeae6dac91ba37a5593",
+    "rust/core/Cargo.toml": "7b0581e0f5aa5ef23a7002d8728c58caacf4ba27002741cfb517c84a548eea7a",
     "rust/core/include/szu_core.h": "62a980ce4d4b60e855903efd72e594cab6074d68734b16a649d81ba9dc4c8f33",
     "rust/core/src/cli.rs": "ff61542153060d7d73b2040f9b61e6fbf56190c7986486f34c63d281c6d14f46",
     "rust/core/src/config.rs": "64fbc2f213e2ac9536508975d73c981d7044444b6e20b6bc25fab75a23860e10",
