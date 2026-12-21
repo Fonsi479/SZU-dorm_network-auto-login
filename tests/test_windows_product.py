@@ -16,6 +16,9 @@ from src.szu_netlogin.contracts import (
     SessionState,
     Support,
 )
+from src.szu_netlogin.coordinator import CampusNetworkCoordinator
+from src.szu_netlogin.dorm_drcom_client import LoginResult, PortalSessionFact
+from src.szu_netlogin.providers.dorm_drcom import DormDrcomProvider
 from src.szu_netlogin.windows_product import (
     EnvironmentSnapshot,
     ProcessAuthenticationLock,
@@ -175,7 +178,40 @@ class WindowsProductTests(unittest.TestCase):
         self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
         get_password.assert_called_once_with(ANY, "dorm")
 
-    def test_dorm_device_limit_reads_zero_credentials_and_sends_zero_login(self):
+    def test_full_or_unknown_device_count_allows_repeated_verified_desktop_recovery(self):
+        now = [0.0]
+        local_ip = "198.51.100.1"
+        client = Mock()
+        client.login_with_result.return_value = LoginResult("success", source_ip=local_ip)
+        dorm = DormDrcomProvider(config(), client_factory=lambda _: client)
+        service = WindowsCampusService(
+            config_loader=config, detector=FakeDetector(), process_lock=FakeProcessLock(),
+            provider_factory=lambda _: {"dorm": dorm, "teaching": FakeProvider("teaching")},
+            coordinator_factory=lambda *args, **kwargs: CampusNetworkCoordinator(
+                *args, clock=lambda: now[0], **kwargs
+            ),
+        )
+        with patch("src.szu_netlogin.windows_product.get_provider_password", return_value="synthetic") as read:
+            for index, count in enumerate([3, 3, None, 4]):
+                offline = PortalSessionFact(state="offline", ip=local_ip, online_device_count=count)
+                online = PortalSessionFact(
+                    state="online", account="synthetic-dorm", ip=local_ip, online_device_count=count,
+                )
+                if index:
+                    now[0] = index * 30 - 1
+                    client.session_fact.side_effect = [offline, offline]
+                    self.assertEqual(service.recover_automatically().error_code, "PROVIDER_BACKING_OFF")
+                    self.assertEqual((read.call_count, client.login_with_result.call_count), (index, index))
+                now[0] = index * 30
+                # Read-only status, final session gate, then server confirmation.
+                client.session_fact.side_effect = [offline, offline, online]
+                result = service.recover_automatically()
+                self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
+                self.assertEqual(result.online_device_count, count)
+                self.assertEqual((read.call_count, client.login_with_result.call_count), (index + 1, index + 1))
+        client.logout.assert_not_called()
+
+    def test_unknown_session_with_device_limit_reads_zero_credentials_and_sends_zero_login(self):
         provider = FakeProvider(
             "dorm",
             session_result=SessionResult(
@@ -242,7 +278,7 @@ class WindowsProductTests(unittest.TestCase):
         self.assertEqual(result.error_code, "SESSION_ONLINE")
         self.assertEqual((get_password.call_count, provider.login_calls), (0, 0))
 
-    def test_recovery_existing_record_or_full_count_never_reads_credentials(self):
+    def test_recovery_blocks_existing_local_record_but_allows_full_count(self):
         direct = lambda _config, _source: InternetProbe(
             False, "timeout", route="campus-direct"
         )
@@ -280,7 +316,7 @@ class WindowsProductTests(unittest.TestCase):
         self.assertEqual(full_result.outcome, AuthOutcome.SUCCEEDED)
         self.assertEqual((get_password.call_count, existing.login_calls, full.login_calls), (1, 0, 1))
 
-    def test_force_login_is_explicit_and_dorm_only(self):
+    def test_legacy_force_login_is_an_ordinary_dorm_login(self):
         provider = FakeProvider(
             "dorm",
             session_result=SessionResult(

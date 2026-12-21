@@ -7,7 +7,7 @@ import os
 from typing import Any, TextIO
 
 from .config import ConfigError, get_password_env_name, load_config
-from .dorm_drcom_client import DORM_ONLINE_DEVICE_LIMIT, DormDrcomClient
+from .dorm_drcom_client import DormDrcomClient
 from .logger import LOG_FILE, get_logger
 from .password_store import describe_password_source, get_password
 from .platform_paths import get_user_log_dir
@@ -114,11 +114,9 @@ def main() -> int:
 
         client = DormDrcomClient(config)
         session = client.session_fact(username, network_status.source_ip)
-        count = session.online_device_count
-        facts = {
-            "state": session.state, "online_device_limit": DORM_ONLINE_DEVICE_LIMIT,
-            "online_device_count": count if type(count) is int and count >= 0 else None,
-        }
+        facts = {"state": session.state}
+        if session.exact_online_record_present is True:
+            facts["exact_online_record_present"] = True
         if session.state == "online":
             facts["account_match"] = session.matches(username, network_status.source_ip)
         decision = core_call("coordinator.legacy_session", {"operation": "login", "session": facts})

@@ -457,7 +457,7 @@ public struct SZUNETFeatureView: View {
         case "CRED_MISSING": "尚未保存密码，请先修改账号或密码。"
         case "AUTH_BAD_PASSWORD": "账号或密码不正确，请更新后重试。"
         case "NET_CAMPUS_EGRESS_UNAVAILABLE": "校园网会话仍在，但直连外网暂不可用；已避免重复登录。"
-        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "强制切换仅适用于宿舍区 Dorm，Teaching 不会发送请求。"
+        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "旧版登录命令仅用于宿舍区，请使用普通登录。"
         case "PROVIDER_DISABLED": "所选校园网区域尚未启用。"
         case "SRUN_LOGOUT_DISABLED": "教学区退出尚未开放，未发送退出请求。"
         case "OPERATION_IN_PROGRESS": "已有校园网操作正在进行，请稍候。"

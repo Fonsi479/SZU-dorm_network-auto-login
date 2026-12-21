@@ -236,38 +236,29 @@ class DesktopBackendTests(unittest.TestCase):
         self.assertEqual(self.service.method_calls[-2:], [call.pause(), call.logout("auto")])
         self.assertTrue(self.backend.state()["paused"])
 
-    def authorize_force(self) -> None:
+    def test_full_device_list_still_runs_normal_manual_login(self) -> None:
+        self.service.status.return_value = snapshot("dorm", "offline", 3)
+        self.assertTrue(self.request("refresh")["success"])
+        self.service.login.return_value = AuthResult(AuthOutcome.SUCCEEDED, "dorm")
+        self.assertTrue(self.request("login")["success"])
+        self.service.login.assert_called_once_with("auto", manual=True)
+
+    def test_device_limit_rejection_does_not_offer_or_permit_a_second_login(self) -> None:
         self.service.login.return_value = AuthResult(
-            AuthOutcome.BLOCKED, "dorm", error_code="AUTH_DEVICE_LIMIT",
+            AuthOutcome.FAILED, "dorm", error_code="AUTH_DEVICE_LIMIT",
             online_device_count=3, online_device_limit=3,
         )
-        self.assertEqual(self.request("login")["code"], "AUTH_DEVICE_LIMIT")
-
-    def test_force_is_unavailable_without_prior_login_or_explicit_confirmation(self) -> None:
-        self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "CONFIRMATION_REQUIRED")
-        self.authorize_force()
-        self.assertEqual(self.request("forceLogin", confirmed=False)["code"], "INVALID_REQUEST")
+        response = self.request("login")
+        self.assertFalse(response["success"])
+        self.assertEqual(response["code"], "AUTH_DEVICE_LIMIT")
+        self.assertIn("服务器", response["message"])
+        self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "INVALID_REQUEST")
+        self.service.login.assert_called_once_with("auto", manual=True)
         self.service.force_login.assert_not_called()
 
-    def test_confirmed_force_runs_once_after_manual_device_limit(self) -> None:
-        self.authorize_force()
-        self.service.force_login.return_value = AuthResult(AuthOutcome.SUCCEEDED, "dorm")
-        self.assertTrue(self.request("forceLogin", confirmed=True)["success"])
-        self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "CONFIRMATION_REQUIRED")
-        self.service.force_login.assert_called_once_with("dorm")
-
-    def test_force_permit_expires_with_generation_deadline_or_later_status(self) -> None:
-        for invalidate in ("generation", "deadline", "status"):
-            with self.subTest(invalidate=invalidate):
-                self.authorize_force()
-                if invalidate == "generation":
-                    self.service.generation += 1
-                elif invalidate == "deadline":
-                    self.now[0] += desktop.FORCE_APPROVAL_SECONDS + 1
-                else:
-                    self.service.status.return_value = snapshot(generation=self.service.generation)
-                    self.request("refresh")
-                self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "CONFIRMATION_REQUIRED")
+    def test_old_switch_command_is_not_a_desktop_action(self) -> None:
+        self.assertEqual(self.request("forceLogin", confirmed=True)["code"], "INVALID_REQUEST")
+        self.assertNotIn("forceLogin", desktop.COMMAND_FIELDS)
         self.service.force_login.assert_not_called()
 
     def test_settings_and_account_changes_preserve_device_data_privacy(self) -> None:

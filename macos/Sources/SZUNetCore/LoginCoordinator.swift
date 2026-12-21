@@ -251,7 +251,7 @@ public final class LoginCoordinator {
             "service_unavailable": "宿舍网门户暂时不可用（HTTP 503）",
             "server_failed": "门户返回失败", "request_exception": "网络请求异常",
             "AUTH_DEVICE_LIMIT": "在线设备已达上限",
-            "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "不允许强制切换设备",
+            "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "当前区域不支持旧版登录命令",
             "cancelled": "操作已取消",
         ]
         if reason.hasPrefix("http_status_") {

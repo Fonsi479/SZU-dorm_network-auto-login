@@ -88,6 +88,7 @@ class AuthResult:
     retryable: bool = False
     online_device_count: int | None = None
     online_device_limit: int | None = None
+    account_match: bool | None = None
 
 
 class CredentialHandle:

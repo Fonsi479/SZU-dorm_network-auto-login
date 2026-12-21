@@ -173,7 +173,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(result.error_code, "NET_CAMPUS_EGRESS_UNAVAILABLE")
         self.assertEqual((spy.calls, provider.login_calls), (0, 0))
 
-    def test_stale_dorm_recovery_blocks_unknown_or_full_count_without_credentials(self):
+    def test_stale_dorm_recovery_still_observes_cooldown_regardless_of_count(self):
         class GuardedDormProvider(StubProvider):
             current = SessionResult(
                 SessionState.UNKNOWN,
@@ -213,7 +213,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
         self.assertEqual((spy.calls, provider.login_calls), (1, 1))
 
-    def test_device_limit_blocks_before_credential_read_or_login(self):
+    def test_unknown_session_blocks_even_with_a_device_limit_code(self):
         class FullDormProvider(StubProvider):
             def session_status(self, context, probe, username):
                 self.session_calls += 1
@@ -234,7 +234,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual((spy.calls, provider.login_calls), (0, 0))
         self.assertEqual((result.online_device_count, result.online_device_limit), (3, 3))
 
-    def test_force_login_requires_confirmation_and_logs_in_once(self):
+    def test_offline_dorm_login_ignores_capacity_in_manual_and_automatic_modes(self):
         class FullDormProvider(StubProvider):
             def session_status(self, context, probe, username):
                 self.session_calls += 1
@@ -244,16 +244,40 @@ class CoordinatorTests(unittest.TestCase):
                     online_device_limit=3,
                 )
 
-        provider = FullDormProvider("dorm")
-        spy = CredentialSpy()
-        result = CampusNetworkCoordinator([provider]).force_login(
-            self.context(), "synthetic", spy
-        )
+        for manual in (True, False):
+            provider = FullDormProvider("dorm")
+            spy = CredentialSpy()
+            result = CampusNetworkCoordinator([provider]).login(
+                self.context(), "synthetic", spy, manual=manual
+            )
+            self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
+            self.assertEqual((spy.calls, provider.login_calls), (1, 1))
 
-        self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
-        self.assertEqual((spy.calls, provider.login_calls), (1, 1))
+    def test_priority_retry_requires_verified_account_address_and_same_network(self):
+        for scenario in ("account", "address", "network", "manual", "unbound", "rejected"):
+            with self.subTest(scenario=scenario):
+                now = [0.0]
+                provider = StubProvider("dorm", login_result=AuthResult(
+                    AuthOutcome.FAILED if scenario == "rejected" else AuthOutcome.SUCCEEDED,
+                    "dorm", session_state=SessionState.ONLINE,
+                    account_match=scenario != "account",
+                    client_ip="198.51.100.2" if scenario == "address" else "198.51.100.1",
+                    error_code="AUTH_DEVICE_LIMIT" if scenario == "rejected" else "",
+                ))
+                coordinator = CampusNetworkCoordinator([provider], clock=lambda: now[0])
+                context = NetworkContext(
+                    0, source_ip="198.51.100.1", source_route_bound=scenario != "unbound"
+                )
+                spy = CredentialSpy()
+                coordinator.login(context, "synthetic", spy, manual=scenario == "manual")
+                if scenario == "network":
+                    context = NetworkContext(coordinator.advance_generation(), source_ip="198.51.100.1", source_route_bound=True)
+                now[0] = 30.0
+                result = coordinator.login(context, "synthetic", spy)
+                self.assertEqual(result.error_code, "PROVIDER_BACKING_OFF")
+                self.assertEqual((spy.calls, provider.login_calls), (1, 1))
 
-    def test_force_login_is_dorm_only_and_unknown_count_cannot_be_bypassed(self):
+    def test_legacy_force_login_is_dorm_only_and_respects_unknown_session(self):
         teaching = StubProvider("teaching")
         teaching_result = CampusNetworkCoordinator(
             [teaching], settings=CoordinatorSettings(teaching_enabled=True)

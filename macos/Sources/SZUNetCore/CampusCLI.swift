@@ -4,8 +4,7 @@ public enum CampusCLICommand: String, Codable, CaseIterable, Sendable {
     case status
     case check
     case login
-    /// Explicitly acknowledged Dorm 3/3 session replacement.  UI/CLI callers
-    /// must obtain a user confirmation before dispatching this command.
+    /// Legacy interactive alias for ordinary Dorm login.
     case forceLogin = "force-login"
     case logout
     case pause

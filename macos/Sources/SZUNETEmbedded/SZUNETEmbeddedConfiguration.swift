@@ -5,6 +5,10 @@ public struct SZUNETEmbeddedConfiguration: Equatable, Sendable {
     // Local to the host app, never copied into the shared account configuration.
     static let dormPriorityKey = "SZUNET.preferThisMacForDormRecovery"
 
+    static func prefersThisMac(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: dormPriorityKey) as? Bool ?? true
+    }
+
     public var hostID: String
     public var displayName: String
     public var bundleIdentifier: String

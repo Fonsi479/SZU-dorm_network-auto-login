@@ -191,6 +191,8 @@ class CampusNetworkCoordinator:
             decision = self._transition(
                 "session", context, providers, common,
                 provider=provider_id, session=self._session_facts(session),
+                # The shared ABI uses its original macOS name for desktop priority.
+                prefer_this_mac=provider_id == "dorm" and automatic and operation == "login",
                 now=self.clock(),
             )
             if decision["action"] == "unchanged":
@@ -214,7 +216,15 @@ class CampusNetworkCoordinator:
                 completion = self._send(
                     "complete", generation=common["generation"], provider=provider_id,
                     outcome=result.outcome.value, error_code=result.error_code or None,
-                    retryable=result.retryable, session={"state": result.session_state.value},
+                    retryable=result.retryable,
+                    session={
+                        "state": result.session_state.value,
+                        "session_matches": (
+                            result.account_match is True and provider_context.source_route_bound
+                            and bool(provider_context.source_ip)
+                            and result.client_ip == provider_context.source_ip
+                        ),
+                    },
                     now=self.clock(), jitter=self.jitter() if result.retryable else 0.0,
                 )
                 if completion["action"] == "blocked":
@@ -449,15 +459,11 @@ class CampusNetworkCoordinator:
 
     @staticmethod
     def _session_facts(session: SessionResult) -> dict[str, Any]:
-        count = getattr(session, "online_device_count", None)
-        limit = getattr(session, "online_device_limit", None)
         return {
             "state": session.state.value,
             "account_match": session.account_match,
             "account_conflict": getattr(session, "account_conflict", False),
             "exact_online_record_present": getattr(session, "exact_online_record_present", None),
-            "online_device_count": count if type(count) is int and count >= 0 else None,
-            "online_device_limit": limit if type(limit) is int and limit > 0 else None,
             "error_code": session.error_code or None,
         }
 

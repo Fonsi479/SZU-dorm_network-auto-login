@@ -34,7 +34,6 @@ AUTO_LOGIN_INITIAL_DELAY_SECONDS = 5
 AUTO_LOGIN_BACKOFF_SECONDS = (120, 300, 600, 900)
 USERNAME_PLACEHOLDER = "你的校园卡号，不要写密码"
 STARTUP_LINK_NAME = "SZU Campus Network.lnk"
-FORCE_APPROVAL_SECONDS = 120
 MAX_LOG_LINES = 80
 PROVIDERS = ("dorm", "teaching")
 NETWORK_CONTEXTS = frozenset({"dorm", "teaching", "ambiguous", "nonCampus", "unknown"})
@@ -264,7 +263,6 @@ COMMAND_FIELDS = {
     "refresh": (),
     "login": (),
     "logout": ("confirmed",),
-    "forceLogin": ("confirmed",),
     "pause": (),
     "resume": (),
     "openConfig": (),
@@ -280,7 +278,6 @@ ACTION_LABELS = {
     "refresh": "刷新状态",
     "login": "登录",
     "logout": "退出账号",
-    "forceLogin": "强制切换",
     "pause": "暂停自动恢复",
     "resume": "恢复自动恢复",
     "openConfig": "打开配置文件",
@@ -295,7 +292,7 @@ ACTION_LABELS = {
 AUTH_MESSAGES = {
     "SESSION_ONLINE": "本机已登录校园网。",
     "SESSION_OFFLINE": "本机已退出校园网。",
-    "AUTH_DEVICE_LIMIT": "账号的在线设备数已达上限。",
+    "AUTH_DEVICE_LIMIT": "校园网服务器因设备数已达上限拒绝了本次登录。",
     "CRED_MISSING": "请先保存当前网络的校园网密码。",
     "AUTH_BAD_PASSWORD": "校园网账号或密码验证失败。",
     "ENV_NON_CAMPUS": "当前没有可验证的校园网络。",
@@ -375,7 +372,7 @@ def should_start_auto_login(status: dict[str, Any]) -> bool:
         return False
     if network == "dorm":
         # The service runs a source-bound egress probe for portal-online
-        # reports. It owns all credential and online-device gates.
+        # reports. Only the service may authorize credential access.
         return provider["state"] in {"online", "offline", "unknown"}
     return provider["state"] == "offline" and status.get("autoLoginProvider") == "teaching"
 
@@ -401,7 +398,6 @@ class DesktopBackend:
         self._next_refresh = clock() + 0.1
         self._last_transition: str | None = None
         self._status: dict[str, Any] | None = None
-        self._force_approval: tuple[int, float] | None = None
         self._logs: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._schedule = AutoLoginBackoff(
             AUTO_LOGIN_BACKOFF_SECONDS,
@@ -580,13 +576,11 @@ class DesktopBackend:
                 None,
             )
             if code is not None:
-                self._force_approval = None
                 self._status = None
                 self._update(error=AUTH_MESSAGES.get(code, "网络发生变化，等待刷新。"))
                 return action_result(False, "状态尚未更新，将自动重试。", code)
 
             self._status = status
-            self._observe_force_eligibility(status)
             self._observe_transition(status)
             providers = {
                 provider: self._provider_snapshot(status["providers"][provider])
@@ -602,12 +596,10 @@ class DesktopBackend:
             return action_result(True, "状态已更新。")
         except ConfigError:
             self._status = None
-            self._force_approval = None
             self._update(error="请检查配置文件，并设置校园网账号。")
             return action_result(False, "配置还未就绪。", "CFG_INVALID")
         except Exception as exc:
             self._status = None
-            self._force_approval = None
             get_logger().warning("Windows status refresh failed (%s)", type(exc).__name__)
             self._update(error="状态刷新失败，将自动重试。")
             return action_result(False, "状态刷新失败，将自动重试。", "INTERNAL_ERROR")
@@ -630,18 +622,6 @@ class DesktopBackend:
             "onlineDeviceCount": _optional_count(item.get("onlineDeviceCount")),
             "onlineDeviceLimit": _optional_count(item.get("onlineDeviceLimit")),
         }
-
-    def _observe_force_eligibility(self, status: dict[str, Any]) -> None:
-        if self._force_approval is None:
-            return
-        dormant = status["providers"]["dorm"]
-        generation, deadline = self._force_approval
-        if (
-            status["networkContext"] != "dorm" or status["generation"] != generation
-            or self._clock() > deadline or not dormant["enabled"] or dormant.get("accountMatch") is True
-            or dormant.get("onlineDeviceCount") != 3 or dormant.get("onlineDeviceLimit") != 3
-        ):
-            self._force_approval = None
 
     def _observe_transition(self, status: dict[str, Any]) -> None:
         provider = status.get("autoLoginProvider")
@@ -671,30 +651,18 @@ class DesktopBackend:
         assert self._service is not None
         if command == "refresh":
             return self._refresh()
-        if command == "forceLogin":
-            approval, self._force_approval = self._force_approval, None
-            if approval is None or approval[0] != self._service.generation or self._clock() > approval[1]:
-                return action_result(False, "请先登录并确认设备切换。", "CONFIRMATION_REQUIRED")
-            result = self._service.force_login("dorm")
+        if command == "login":
+            result = self._service.login("auto", manual=True)
+        elif command == "logout":
+            self._service.pause()
+            if not is_paused():
+                return action_result(False, "自动恢复未暂停，退出操作已停止。", "PAUSE_FAILED")
+            self._update(paused=True, pauseDescription=describe_pause_state())
+            if self._closed.is_set():
+                return action_result(False, "窗口正在关闭。", "OPERATION_CANCELLED")
+            result = self._service.logout("auto")
         else:
-            if command not in {"openConfig", "openLog", "report"}:
-                self._force_approval = None
-            if command == "login":
-                result = self._service.login("auto", manual=True)
-                if result.provider_id == "dorm" and result.error_code == "AUTH_DEVICE_LIMIT":
-                    self._force_approval = (
-                        self._service.generation, self._clock() + FORCE_APPROVAL_SECONDS,
-                    )
-            elif command == "logout":
-                self._service.pause()
-                if not is_paused():
-                    return action_result(False, "自动恢复未暂停，退出操作已停止。", "PAUSE_FAILED")
-                self._update(paused=True, pauseDescription=describe_pause_state())
-                if self._closed.is_set():
-                    return action_result(False, "窗口正在关闭。", "OPERATION_CANCELLED")
-                result = self._service.logout("auto")
-            else:
-                return self._settings_action(command, args)
+            return self._settings_action(command, args)
         self._next_refresh = self._clock()
         return auth_result(result, ACTION_LABELS[command])
 
@@ -769,6 +737,4 @@ class DesktopBackend:
             providers = state["providers"]
             providers[args["provider"]]["account"] = _masked_account(args["account"].strip())
             self._update(providers=providers)
-        if command == "forceLogin":
-            return action_result(False, "请先登录并确认设备切换。", "CONFIRMATION_REQUIRED")
         return action_result(True, f"离线演示 · {ACTION_LABELS[command]}。")

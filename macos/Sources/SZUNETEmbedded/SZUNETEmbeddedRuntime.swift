@@ -203,7 +203,7 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
             controller: try CampusProductRuntime.make(
                 paths: paths,
                 credentialAccessMode: configuration.credentialMode,
-                prefersThisMac: { UserDefaults.standard.bool(forKey: SZUNETEmbeddedConfiguration.dormPriorityKey) },
+                prefersThisMac: { SZUNETEmbeddedConfiguration.prefersThisMac() },
                 automaticCredentialAuthorization: {
                     (try? await stateStore.verifyOwnership(hostID: configuration.hostID)) == true
                         && SZUNETAutomaticAuthenticationGate.isEligible()

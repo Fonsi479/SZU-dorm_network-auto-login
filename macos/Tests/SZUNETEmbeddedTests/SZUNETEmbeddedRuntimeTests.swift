@@ -6,6 +6,18 @@ import SZUNetCore
 
 @Suite("SZUNET embedded runtime")
 struct SZUNETEmbeddedRuntimeTests {
+    @Test("Dorm priority defaults on and honors an existing local opt-out")
+    func dormPriorityDefault() throws {
+        let suite = "SZUNET.tests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(SZUNETEmbeddedConfiguration.prefersThisMac(in: defaults))
+        defaults.set(false, forKey: SZUNETEmbeddedConfiguration.dormPriorityKey)
+        #expect(!SZUNETEmbeddedConfiguration.prefersThisMac(in: defaults))
+        defaults.set(true, forKey: SZUNETEmbeddedConfiguration.dormPriorityKey)
+        #expect(SZUNETEmbeddedConfiguration.prefersThisMac(in: defaults))
+    }
+
     @Test("automatic authentication power policy allows AC and awake battery, suppresses asleep battery")
     func automaticAuthenticationPowerPolicy() {
         #expect(SZUNETAutomaticAuthenticationGate.isEligible(

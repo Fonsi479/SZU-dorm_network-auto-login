@@ -29,7 +29,7 @@ interface ActionResult {
 }
 type BridgeArgs = Record<string, string | boolean>;
 type ActionCommand = "refresh" | "login" | "pause" | "resume" | "openConfig" | "openLog"
-  | "report" | "resetPause" | "logout" | "forceLogin" | "setProvider" | "setAccount"
+  | "report" | "resetPause" | "logout" | "setProvider" | "setAccount"
   | "setPassword" | "setStartup";
 interface DesktopBridge {
   postMessage(message: { id: number; command: string; args: BridgeArgs }): void;
@@ -281,13 +281,11 @@ async function act(command: ActionCommand, args: BridgeArgs, label: string): Pro
   sending = true;
   updateControls();
   notice("正在" + label + "…");
-  let offerSwitch = false;
   try {
     const response = request<ActionResult>(command, args);
     if (command === "setPassword") delete args.password;
     const result = await response;
     notice(result.message || (result.success ? label + "完成。" : label + "失败。"), !result.success);
-    offerSwitch = command === "login" && result.success === false && result.code === "AUTH_DEVICE_LIMIT";
   } catch (error) {
     notice(errorMessage(error), true);
   } finally {
@@ -297,10 +295,9 @@ async function act(command: ActionCommand, args: BridgeArgs, label: string): Pro
     sending = false;
     updateControls();
   }
-  if (offerSwitch && connected && !state.busy) openEditor({ kind: "forceLogin" });
 }
 
-type EditorMode = { kind: "account" | "password"; provider: ProviderId } | { kind: "logout" | "forceLogin" };
+type EditorMode = { kind: "account" | "password"; provider: ProviderId } | { kind: "logout" };
 const editor = element<HTMLDialogElement>("editor");
 const form = element<HTMLFormElement>("editor-form");
 const accountInput = element<HTMLInputElement>("account-input");
@@ -333,14 +330,10 @@ function openEditor(next: EditorMode): void {
       ? "当前账号 · " + (masked || "未设置")
       : "为" + name + "账号 " + (masked || "（未设置）") + " 保存密码。";
     element("confirm").textContent = "保存";
-  } else if (next.kind === "logout") {
+  } else {
     element("dialog-title").textContent = "退出校园网账号？";
     element("dialog-description").textContent = "退出后将暂停自动恢复，直到你手动恢复。";
     element("confirm").textContent = "退出账号";
-  } else {
-    element("dialog-title").textContent = "切换到本机登录？";
-    element("dialog-description").textContent = "账号的在线设备已达上限。继续后，服务端将选择一台已在线的设备下线。";
-    element("confirm").textContent = "确认切换";
   }
   editor.showModal();
   (account ? accountInput : password ? passwordInput : element("cancel")).focus();
@@ -383,9 +376,8 @@ form.addEventListener("submit", (event) => {
     closeEditor();
     void act("setPassword", { provider, password }, "保存密码");
   } else {
-    const command = mode.kind;
     closeEditor();
-    void act(command, { confirmed: true }, command === "logout" ? "退出账号" : "切换到本机");
+    void act("logout", { confirmed: true }, "退出账号");
   }
 });
 

@@ -399,7 +399,7 @@ public enum CampusProductRuntime {
     public static func make(
         paths: AppPaths = .standard,
         credentialAccessMode: CampusCredentialAccessMode = .local,
-        prefersThisMac: @escaping @Sendable () -> Bool = { false },
+        prefersThisMac: @escaping @Sendable () -> Bool = { true },
         automaticCredentialAuthorization: (@Sendable () async -> Bool)? = nil
     ) throws -> CampusProductController {
         let configurationStore = ConfigurationStore(paths: paths)

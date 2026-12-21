@@ -43,7 +43,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     subparsers.add_parser("resume", help="恢复自动登录")
     subparsers.add_parser("status", help="查看当前状态")
     subparsers.add_parser("login-now", help="立即登录")
-    subparsers.add_parser("force-login", help="确认后强制切换宿舍区在线设备")
+    subparsers.add_parser("force-login", help="兼容旧版命令，执行宿舍区普通登录")
     # Windows frozen dispatch uses the explicit -now spelling while the
     # regular CLI keeps the shorter documented command.
     subparsers.add_parser("force-login-now", help=argparse.SUPPRESS)

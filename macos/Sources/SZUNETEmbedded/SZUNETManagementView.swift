@@ -303,7 +303,7 @@ public struct SZUNETManagementView: View {
             CampusSettingRow(
                 systemImage: "desktopcomputer",
                 title: "宿舍网优先重连",
-                detail: "仅限这台 Mac。连续掉线也会尝试重连，成功后至少间隔 30 秒。网关仍可断开连接。"
+                detail: "本机掉线后优先重连，即使设备已满也会尝试登录。每次成功后至少间隔 30 秒。"
             ) {
                 Toggle("宿舍网优先重连", isOn: $model.prefersThisMac)
                     .labelsHidden()
@@ -635,7 +635,7 @@ final class SZUNETManagementModel: ObservableObject {
     @Published var result: SZUNETCommandResult?
     @Published var ownership: CampusAutomationOwnershipSnapshot?
     @Published var selectedProvider = SZUNETCommandProvider.auto
-    @Published var prefersThisMac = false {
+    @Published var prefersThisMac = true {
         didSet {
             guard !isVisualReference else { return }
             UserDefaults.standard.set(prefersThisMac, forKey: SZUNETEmbeddedConfiguration.dormPriorityKey)
@@ -654,7 +654,7 @@ final class SZUNETManagementModel: ObservableObject {
     init(runtime: SZUNETEmbeddedRuntime) {
         self.runtime = runtime
         isVisualReference = false
-        prefersThisMac = UserDefaults.standard.bool(forKey: SZUNETEmbeddedConfiguration.dormPriorityKey)
+        prefersThisMac = SZUNETEmbeddedConfiguration.prefersThisMac()
         credentialDisclosureText = runtime.configuration.credentialMode.sharesCredentialsWithOfficialClients
             ? "凭据保存到官方客户端共享的 macOS 钥匙串访问组。"
             : "本地构建不会与官方客户端共享凭据；密码只写入当前钥匙串范围。"
@@ -1117,7 +1117,7 @@ final class SZUNETManagementModel: ObservableObject {
         case "ENV_SOURCE_ROUTE_UNVERIFIED": "校园网源路由尚未确认"
         case "AUTH_BAD_PASSWORD": "校园网账号或密码错误"
         case "NET_CAMPUS_EGRESS_UNAVAILABLE": "校园网出口暂不可用"
-        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "当前登录区域不支持强制切换"
+        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "当前登录区域不支持旧版登录命令"
         case "AUTH_NOT_CONFIRMED": "登录结果尚未确认"
         case "SESSION_ONLINE": "退出尚未确认"
         case "SESSION_ACCOUNT_UNVERIFIED": "校园网在线账号未核对通过"
@@ -1143,7 +1143,7 @@ final class SZUNETManagementModel: ObservableObject {
         case "ENV_SOURCE_ROUTE_UNVERIFIED": "未确认校园网源地址与路由，本次认证没有继续。"
         case "AUTH_BAD_PASSWORD": "请检查账号和密码，现有密码不会显示在界面中。"
         case "NET_CAMPUS_EGRESS_UNAVAILABLE": "门户仍保留本机在线记录，但绑定校园源地址的直连外网检测失败；已避免无效重复登录。"
-        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "强制切换仅适用于宿舍区 Dorm；Teaching 不会发送此请求。"
+        case "AUTH_DEVICE_REPLACEMENT_UNSUPPORTED": "旧版登录命令仅用于宿舍区，请使用普通登录。"
         case "AUTH_NOT_CONFIRMED": "认证请求已返回，但门户尚未确认当前账号在线。"
         case "SESSION_ONLINE": "退出请求已发送，但门户仍报告当前账号在线。"
         case "SESSION_ACCOUNT_UNVERIFIED": "门户报告本机在线，但账号或设备与当前配置不一致；未发送登录或退出请求。"

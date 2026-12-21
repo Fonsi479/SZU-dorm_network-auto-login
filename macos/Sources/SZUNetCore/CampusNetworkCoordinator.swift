@@ -193,7 +193,7 @@ public actor CampusNetworkCoordinator {
         )
     }
 
-    /// The caller invokes replacement after the user explicitly confirms it.
+    /// Compatibility entry point for an ordinary manual Dorm login.
     public func forceLogin(
         context: CampusNetworkContext,
         username: String,
@@ -595,8 +595,6 @@ public actor CampusNetworkCoordinator {
             "state": session.state.rawValue, "account_match": match as Any? ?? NSNull(),
             "account_conflict": session.accountMatch == .differs,
             "exact_online_record_present": session.exactOnlineRecordPresent as Any? ?? NSNull(),
-            "online_device_count": session.onlineDeviceCount.flatMap { $0 >= 0 ? $0 : nil } as Any? ?? NSNull(),
-            "online_device_limit": session.onlineDeviceLimit.flatMap { $0 > 0 ? $0 : nil } as Any? ?? NSNull(),
             "error_code": session.errorCode as Any? ?? NSNull(),
         ]
     }

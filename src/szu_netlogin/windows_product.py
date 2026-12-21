@@ -362,46 +362,26 @@ class WindowsCampusService:
             self.process_lock.release()
 
     def force_login(self, requested_provider: str = "dorm") -> AuthResult:
-        """Perform an explicitly confirmed Dorm slot replacement.
-
-        This is separate from ``login`` so automatic/background callers cannot
-        opt into eviction accidentally.  The coordinator re-reads the portal
-        list and accepts the operation only when it still observes a confirmed
-        full Dorm account (3/3 devices).
-        """
-
+        """Legacy CLI alias for a normal manual Dorm login."""
         if requested_provider != "dorm":
             return AuthResult(
                 AuthOutcome.BLOCKED,
                 requested_provider,
                 error_code="AUTH_DEVICE_REPLACEMENT_UNSUPPORTED",
             )
-        if not self._acquire_lock(self.operation_wait_seconds):
-            return AuthResult(AuthOutcome.BLOCKED, requested_provider, error_code="OPERATION_IN_PROGRESS")
-        try:
-            return self._login_locked(requested_provider, manual=True, force=True)
-        finally:
-            self.process_lock.release()
+        return self.login("dorm", manual=True)
 
     def _login_locked(
         self,
         requested_provider: str,
         *,
         manual: bool,
-        force: bool = False,
     ) -> AuthResult:
         config = self.config_loader()
         snapshot = self.detector.detect(config, self.generation)
         _providers, coordinator = self._runtime(config)
 
         credential_loaders = self._credential_loaders(config)
-        if force:
-            return coordinator.force_login(
-                snapshot.contexts,
-                self._usernames(config),
-                credential_loaders,
-                requested_provider=requested_provider,
-            )
         return coordinator.login(
             snapshot.contexts,
             self._usernames(config),
