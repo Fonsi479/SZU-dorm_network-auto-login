@@ -505,7 +505,15 @@ struct SZUNETModuleTests {
         store.networkDidChange()
         store.wakeDidOccur()
         store.networkDidChange()
-        try? await Task.sleep(for: .milliseconds(100))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            let count = await executor.recordedCommands().count
+            if !store.isWorking && count >= 3 {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        await waitUntilStoreIdle(store)
 
         let diagnostics = await store.diagnosticSnapshot()
         let commands = await executor.recordedCommands()
