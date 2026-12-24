@@ -72,25 +72,40 @@ public final class DrCOMClient {
         )
         guard !query.isEmpty else { return LoginResult(status: .failed, reason: "internal_error") }
         var arguments: [String: Any] = ["recover_ambiguous": true]
+        var httpStatus = 0
+        var acceptedLabel = "unknown"
+        var alreadyOnline = false
+        var errCodeChecked = false
         do {
             let response = try await transport.get(
                 loginURL, query: query, headers: endpoints.headers(),
                 timeout: timeout, sourceIP: sourceIP
             )
+            httpStatus = response.statusCode
             logger.info("宿舍区 Dr.COM 登录 HTTP 状态码=\(response.statusCode)")
             arguments["http_status"] = response.statusCode
             arguments["text"] = response.bodyText
+            if (200..<300).contains(response.statusCode) {
+                let parsed = DormRust.call("parse", ["text": response.bodyText])["value"] ?? NSNull()
+                let verdict = DormRust.call("classify", ["value": parsed])
+                if let accepted = verdict["accepted"] as? Bool {
+                    acceptedLabel = accepted ? "true" : "false"
+                }
+                alreadyOnline = verdict["already_online"] as? Bool == true
+            }
         } catch is CancellationError {
             arguments["transport_error"] = "request_cancelled"
         } catch {
-            logger.error("宿舍区 Dr.COM 登录请求失败")
             let detail = error.localizedDescription.lowercased()
-            arguments["transport_error"] = detail.contains("timeout") || detail.contains("connect")
+            let transportError = detail.contains("timeout") || detail.contains("connect")
                 ? "gateway_unreachable" : "request_exception"
+            logger.error("宿舍区 Dr.COM 登录请求失败 reason=\(transportError)")
+            arguments["transport_error"] = transportError
         }
 
         var step = DormRust.call("login_step", arguments)
         if step["fetch_err_code"] as? Bool == true, let errCodeURL = endpoints.errCodeURL {
+            errCodeChecked = true
             let errQuery = PortalRequestBuilder.errCode(
                 configuration: configuration,
                 sourceIP: sourceIP,
@@ -106,16 +121,38 @@ public final class DrCOMClient {
             }
             step = DormRust.call("login_step", arguments)
         }
+        if httpStatus > 0 {
+            let preVerifyStatus = Self.safeToken(step["status"])
+            let preVerifyReason = Self.safeToken(step["reason"])
+            let serviceUnavailable = step["service_unavailable"] as? Bool == true
+            logger.info(
+                "宿舍区 Dr.COM 登录判定 http_status=\(httpStatus) status=\(preVerifyStatus) "
+                    + "accepted=\(acceptedLabel) already_online=\(alreadyOnline) "
+                    + "err_code_checked=\(errCodeChecked) service_unavailable=\(serviceUnavailable) "
+                    + "reason=\(preVerifyReason)"
+            )
+        }
         if step["verify"] as? Bool == true {
-            let confirmed = await PortalSessionReader(
+            let verification = await PortalSessionReader(
                 configuration: configuration, transport: transport, logger: logger
-            ).verifyLogin(
+            ).verifyLoginResult(
                 username: username,
                 sourceIP: sourceIP,
                 serviceUnavailable: step["service_unavailable"] as? Bool == true
             )
-            if let confirmed { arguments["verification"] = confirmed } else { arguments["verification"] = NSNull() }
+            if let confirmed = verification.confirmed {
+                arguments["verification"] = confirmed
+            } else {
+                arguments["verification"] = NSNull()
+            }
             step = DormRust.call("login_step", arguments)
+            let confirmedLabel = verification.confirmed.map { $0 ? "true" : "false" } ?? "unknown"
+            logger.info(
+                "宿舍区 Dr.COM 登录核验 confirmed=\(confirmedLabel) "
+                    + "session_state=\(Self.safeToken(verification.sessionState)) "
+                    + "account_match=\(Self.safeToken(verification.accountMatch)) "
+                    + "reason=\(Self.safeToken(step["reason"]))"
+            )
         }
         return LoginResult(
             status: PortalResultStatus(rawValue: step["status"] as? String ?? "") ?? .failed,
@@ -191,6 +228,14 @@ public final class DrCOMClient {
         guard let host = url.host else { return "" }
         let port = UInt16(url.port ?? (url.scheme == "https" ? 443 : 80))
         return (try? SocketHTTPClient.sourceAddress(host: host, port: port, timeout: timeout)) ?? ""
+    }
+
+    private static func safeToken(_ value: Any?, fallback: String = "unknown") -> String {
+        guard let raw = value as? String, !raw.isEmpty else { return fallback }
+        guard raw.range(of: #"\A[A-Za-z0-9_.-]{1,48}\z"#, options: .regularExpression) != nil else {
+            return "other"
+        }
+        return raw
     }
 
 }

@@ -1,5 +1,11 @@
 import Foundation
 
+struct LoginVerificationResult: Equatable {
+    var confirmed: Bool?
+    var sessionState: String
+    var accountMatch: String
+}
+
 final class PortalSessionReader {
     private let configuration: AppConfiguration
     private let transport: HTTPTransporting
@@ -25,17 +31,34 @@ final class PortalSessionReader {
         sourceIP: String,
         serviceUnavailable: Bool = false
     ) async -> Bool? {
-        await verify(
+        await verifyLoginResult(
+            username: username,
+            sourceIP: sourceIP,
+            serviceUnavailable: serviceUnavailable
+        ).confirmed
+    }
+
+    func verifyLoginResult(
+        username: String,
+        sourceIP: String,
+        serviceUnavailable: Bool = false
+    ) async -> LoginVerificationResult {
+        let result = await verify(
             username: username,
             sourceIP: sourceIP,
             logout: false,
             serviceUnavailable: serviceUnavailable
-        )["confirmed"] as? Bool
+        )
+        return LoginVerificationResult(
+            confirmed: result.step["confirmed"] as? Bool,
+            sessionState: result.sessionState,
+            accountMatch: result.accountMatch
+        )
     }
 
     func verifyLogout(username: String, sourceIP: String) async -> PortalSessionState {
         let result = await verify(username: username, sourceIP: sourceIP, logout: true)
-        return PortalSessionState(rawValue: result["state"] as? String ?? "") ?? .unknown
+        return PortalSessionState(rawValue: result.step["state"] as? String ?? "") ?? .unknown
     }
 
     private func verify(
@@ -43,17 +66,23 @@ final class PortalSessionReader {
         sourceIP: String,
         logout: Bool,
         serviceUnavailable: Bool = false
-    ) async -> [String: Any] {
+    ) async -> (step: [String: Any], sessionState: String, accountMatch: String) {
         var observations: [String] = []
+        var lastSessionState = "unknown"
+        var lastAccountMatch = "unknown"
         while !Task.isCancelled {
             let step = DormRust.call("verify_step", [
                 "observations": observations,
                 "logout": logout,
                 "service_unavailable": serviceUnavailable,
             ])
-            guard let delay = step["delay_ms"] as? UInt64 else { return step }
+            guard let delay = step["delay_ms"] as? UInt64 else {
+                return (step, lastSessionState, lastAccountMatch)
+            }
             if delay > 0 {
-                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return [:] }
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch {
+                    return ([:], lastSessionState, lastAccountMatch)
+                }
             }
             let fact: PortalSessionFact
             if logout {
@@ -66,18 +95,34 @@ final class PortalSessionReader {
                 ])
                 if let state = start["state"] as? String, !state.isEmpty {
                     observations.append(state)
+                    lastSessionState = state
                     continue
                 }
                 fact = await sessionFact(username: username, sourceIP: sourceIP, status: status)
             } else {
                 fact = await sessionFact(username: username, sourceIP: sourceIP)
+                lastSessionState = fact.state.rawValue
+                if fact.state == .online {
+                    let result = DormRust.call("session_result", fact.arguments(
+                        username: username,
+                        sourceIP: sourceIP,
+                        accountPrefix: configuration.auth.accountPrefix
+                    ))
+                    lastAccountMatch = switch result["account_match"] as? Bool {
+                    case .some(true): "matches"
+                    case .some(false): "differs"
+                    case .none: "unknown"
+                    }
+                } else {
+                    lastAccountMatch = "unknown"
+                }
             }
             let matched = !logout && fact.matches(
                 username: username, sourceIP: sourceIP, accountPrefix: configuration.auth.accountPrefix
             )
             observations.append(matched ? "matches" : fact.state.rawValue)
         }
-        return [:]
+        return ([:], lastSessionState, lastAccountMatch)
     }
 
     func sessionFact(username: String, sourceIP: String) async -> PortalSessionFact {
@@ -151,11 +196,32 @@ final class PortalSessionReader {
                 url, query: query, headers: endpoints.headers(),
                 timeout: TimeInterval(configuration.auth.timeoutSeconds), sourceIP: sourceIP
             )
-            guard (200..<300).contains(response.statusCode) else { return nil }
+            guard (200..<300).contains(response.statusCode) else {
+                logger.warning(
+                    "门户会话数据读取非成功状态 endpoint=\(Self.safeEndpointName(url)) status_code=\(response.statusCode)"
+                )
+                return nil
+            }
             return response.bodyText
         } catch {
             logger.info("门户会话数据读取失败 endpoint=\(url.path)")
             return nil
+        }
+    }
+
+    private static func safeEndpointName(_ url: URL) -> String {
+        switch url.path {
+        case "/drcom/chkstatus": return "chkstatus"
+        case "/eportal/portal/online_list": return "online_list"
+        case "/eportal/portal/page/loadConfig": return "loadConfig"
+        case "/a79.htm": return "a79"
+        default:
+            let last = url.lastPathComponent
+            guard !last.isEmpty,
+                  last.range(of: #"\A[A-Za-z0-9_.-]{1,32}\z"#, options: .regularExpression) != nil else {
+                return "other"
+            }
+            return last
         }
     }
 }

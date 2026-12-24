@@ -424,7 +424,8 @@ public enum CampusProductRuntime {
             authenticationLockURL: paths.authenticationLockFile
         )
         let detector = CampusEnvironmentDetector(
-            legacyConfigurationProvider: { legacyBox.current }
+            legacyConfigurationProvider: { legacyBox.current },
+            logger: logger
         )
         return CampusProductController(
             detector: detector,

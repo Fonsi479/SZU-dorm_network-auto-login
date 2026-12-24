@@ -93,33 +93,49 @@ public final class SourceBoundTeachingPortalLoader: TeachingPortalEntryLoading, 
 }
 
 public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unchecked Sendable {
+    private struct DetectionLogSignature: Equatable {
+        let category: CampusNetworkCategory
+        let dormVerified: Bool
+        let teachingEnabled: Bool
+        let teachingRouteReachable: Bool
+        let teachingVerified: Bool
+        let errorCode: String
+    }
+
     private let legacyConfigurationProvider: @Sendable () -> AppConfiguration
     private let networkProbe: NetworkProbing
     private let routeResolver: SourceRouteResolving
     private let teachingLoader: TeachingPortalEntryLoading
+    private let logger: AppLogger
+    private let logLock = NSLock()
+    private var lastLoggedSignature: DetectionLogSignature?
 
     public init(
         legacyConfiguration: AppConfiguration,
         networkProbe: NetworkProbing = NetworkProbe(),
         routeResolver: SourceRouteResolving = SourceRouteResolver(),
-        teachingLoader: TeachingPortalEntryLoading = SourceBoundTeachingPortalLoader()
+        teachingLoader: TeachingPortalEntryLoading = SourceBoundTeachingPortalLoader(),
+        logger: AppLogger = AppLogger()
     ) {
         self.legacyConfigurationProvider = { legacyConfiguration }
         self.networkProbe = networkProbe
         self.routeResolver = routeResolver
         self.teachingLoader = teachingLoader
+        self.logger = logger
     }
 
     public init(
         legacyConfigurationProvider: @escaping @Sendable () -> AppConfiguration,
         networkProbe: NetworkProbing = NetworkProbe(),
         routeResolver: SourceRouteResolving = SourceRouteResolver(),
-        teachingLoader: TeachingPortalEntryLoading = SourceBoundTeachingPortalLoader()
+        teachingLoader: TeachingPortalEntryLoading = SourceBoundTeachingPortalLoader(),
+        logger: AppLogger = AppLogger()
     ) {
         self.legacyConfigurationProvider = legacyConfigurationProvider
         self.networkProbe = networkProbe
         self.routeResolver = routeResolver
         self.teachingLoader = teachingLoader
+        self.logger = logger
     }
 
     public func detect(
@@ -153,6 +169,8 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 sourceIP: dormStatus.sourceIP,
                 dorm: dormVerified,
                 teaching: false,
+                teachingEnabled: false,
+                teachingRouteReachable: false,
                 probesOffCampus: configuration.dorm.enabled && !dormStatus.gatewayReachable,
                 errorCode: configuration.dorm.enabled ? nil : "PROVIDER_DISABLED"
             )
@@ -164,6 +182,8 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
                 sourceIP: dormStatus.sourceIP,
                 dorm: dormVerified,
                 teaching: false,
+                teachingEnabled: true,
+                teachingRouteReachable: false,
                 errorCode: "ENV_PORTAL_IDENTITY_UNVERIFIED"
             )
         }
@@ -188,9 +208,16 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
         }
         let sourceIP = teachingVerified ? teachingRoute.sourceIP : dormStatus.sourceIP
         return detection(
-            generation: generation, sourceIP: sourceIP, dorm: dormVerified, teaching: teachingVerified,
+            generation: generation,
+            sourceIP: sourceIP,
+            dorm: dormVerified,
+            teaching: teachingVerified,
+            teachingEnabled: true,
+            teachingRouteReachable: teachingRoute.reachable,
             probesOffCampus: configuration.dorm.enabled && !dormStatus.gatewayReachable && !teachingRoute.reachable,
-            portalURL: teachingVerified ? resolvedTeachingURL : nil, portalHTML: teachingHTML, errorCode: nil
+            portalURL: teachingVerified ? resolvedTeachingURL : nil,
+            portalHTML: teachingHTML,
+            errorCode: nil
         )
     }
 
@@ -209,6 +236,8 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
         sourceIP: String,
         dorm: Bool,
         teaching: Bool,
+        teachingEnabled: Bool,
+        teachingRouteReachable: Bool,
         probesOffCampus: Bool = false,
         portalURL: URL? = nil,
         portalHTML: String = "",
@@ -225,11 +254,66 @@ public final class CampusEnvironmentDetector: CampusEnvironmentDetecting, @unche
             ])
             guard let raw = decision["category"] as? String, let category = CampusNetworkCategory(rawValue: raw)
             else { throw CampusRustError(code: "CORE_INVALID_RESPONSE") }
-            return CampusDetection(category: category, context: context,
-                                   errorCode: category == .ambiguous ? "ENV_AMBIGUOUS" : errorCode)
+            let resolvedErrorCode = category == .ambiguous ? "ENV_AMBIGUOUS" : errorCode
+            logDetectionIfNeeded(
+                category: category,
+                dormVerified: dorm,
+                teachingEnabled: teachingEnabled,
+                teachingRouteReachable: teachingRouteReachable,
+                teachingVerified: teaching,
+                errorCode: resolvedErrorCode
+            )
+            return CampusDetection(category: category, context: context, errorCode: resolvedErrorCode)
         } catch {
+            logDetectionIfNeeded(
+                category: .unknown,
+                dormVerified: dorm,
+                teachingEnabled: teachingEnabled,
+                teachingRouteReachable: teachingRouteReachable,
+                teachingVerified: teaching,
+                errorCode: "INTERNAL_ERROR"
+            )
             return CampusDetection(category: .unknown, context: CampusNetworkContext(generation: generation),
                                    errorCode: "INTERNAL_ERROR")
         }
+    }
+
+    private func logDetectionIfNeeded(
+        category: CampusNetworkCategory,
+        dormVerified: Bool,
+        teachingEnabled: Bool,
+        teachingRouteReachable: Bool,
+        teachingVerified: Bool,
+        errorCode: String?
+    ) {
+        let safeErrorCode = Self.safeErrorCode(errorCode)
+        let signature = DetectionLogSignature(
+            category: category,
+            dormVerified: dormVerified,
+            teachingEnabled: teachingEnabled,
+            teachingRouteReachable: teachingRouteReachable,
+            teachingVerified: teachingVerified,
+            errorCode: safeErrorCode
+        )
+        let shouldLog: Bool = logLock.withLock {
+            if lastLoggedSignature == signature { return false }
+            lastLoggedSignature = signature
+            return true
+        }
+        guard shouldLog else { return }
+        logger.info(
+            "环境检测：category=\(category.rawValue) dorm_verified=\(dormVerified) "
+                + "teaching_enabled=\(teachingEnabled) "
+                + "teaching_route_reachable=\(teachingRouteReachable) "
+                + "teaching_verified=\(teachingVerified) error_code=\(safeErrorCode)"
+        )
+    }
+
+    private static func safeErrorCode(_ value: String?) -> String {
+        guard let value, !value.isEmpty else { return "none" }
+        guard value.range(of: #"\A[A-Za-z0-9_.-]{1,64}\z"#, options: .regularExpression) != nil else {
+            return "other"
+        }
+        return value
     }
 }
