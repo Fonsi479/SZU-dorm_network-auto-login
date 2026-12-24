@@ -277,6 +277,92 @@ struct SZUNETEmbeddedRuntimeTests {
         try await runtime.shutdown()
     }
 
+    @Test("off-campus stabilization allows exactly one fresh window on follow-up network change")
+    func offCampusStabilizationResetsAtMostOnce() async throws {
+        let (changes, signal) = AsyncStream<Void>.makeStream()
+        let controller = FakeController(onNetworkChange: { signal.yield(()) })
+        await controller.setSnapshot(
+            CampusProductSnapshot(
+                generation: 0,
+                category: .nonCampus,
+                automaticEnabled: true,
+                dorm: .init(enabled: true, accountLabel: "u***r", lifecycle: "idle"),
+                teaching: .init(enabled: false, accountLabel: "", lifecycle: "idle"),
+                lastErrorCode: "ENV_NON_CAMPUS"
+            )
+        )
+        let sleeper = CancellableStabilizationSleeper()
+        let runtime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            sleep: { duration in try await sleeper.sleep(duration) },
+            automaticRecoveryStabilizationDelay: .seconds(10)
+        )
+        try await runtime.start(enabled: true)
+        var notifications = changes.makeAsyncIterator()
+
+        let first = Task { await runtime.networkDidChange() }
+        _ = await notifications.next()
+        await sleeper.waitUntilWaiters(1)
+
+        // Follow-up network change after disconnect (e.g. DHCP lease acquired) resets once.
+        let second = Task { await runtime.networkDidChange() }
+        _ = await notifications.next()
+        await sleeper.waitUntilWaiters(2)
+        await sleeper.waitUntilCancelled(1)
+        await first.value
+        #expect(await controller.automaticRecoveryCount == 0)
+
+        // Additional bursts keep the reset deadline so recovery cannot be starved.
+        var extra: [Task<Void, Never>] = []
+        for _ in 0..<2 {
+            extra.append(Task { await runtime.networkDidChange() })
+            _ = await notifications.next()
+        }
+        #expect(await sleeper.waiterCount == 2)
+        #expect(await controller.automaticRecoveryCount == 0)
+
+        await sleeper.releaseAll()
+        await second.value
+        for task in extra { await task.value }
+
+        #expect(await sleeper.waiterCount == 2)
+        #expect(await sleeper.cancelledCount == 1)
+        #expect(await controller.networkChangeCount == 4)
+        #expect(await controller.automaticRecoveryCount == 1)
+
+        // Once the cycle completes, a new campus-state burst keeps a single deadline again.
+        await controller.setSnapshot(
+            CampusProductSnapshot(
+                generation: 4,
+                category: .dorm,
+                automaticEnabled: true,
+                dorm: .init(enabled: true, accountLabel: "u***r", lifecycle: "offline"),
+                teaching: .init(enabled: false, accountLabel: "", lifecycle: "idle")
+            )
+        )
+        let campusSleeper = CancellableStabilizationSleeper()
+        let campusRuntime = makeRuntime(
+            controller: controller,
+            store: FakeStateStore(),
+            sleep: { duration in try await campusSleeper.sleep(duration) },
+            automaticRecoveryStabilizationDelay: .seconds(10)
+        )
+        try await campusRuntime.start(enabled: true)
+        let campusFirst = Task { await campusRuntime.networkDidChange() }
+        _ = await notifications.next()
+        await campusSleeper.waitUntilWaiters(1)
+        let campusSecond = Task { await campusRuntime.networkDidChange() }
+        _ = await notifications.next()
+        #expect(await campusSleeper.waiterCount == 1)
+        #expect(await campusSleeper.cancelledCount == 0)
+        await campusSleeper.releaseAll()
+        await campusFirst.value
+        await campusSecond.value
+        try await campusRuntime.shutdown()
+        try await runtime.shutdown()
+    }
+
     @Test("host automatic recovery waits for a pending network stabilization")
     func hostRecoveryCannotBypassStabilization() async throws {
         let controller = FakeController()
@@ -779,6 +865,7 @@ private actor FakeController: SZUNETEmbeddedControlling {
     }
 
     func currentSnapshot() -> CampusProductSnapshot { snapshot }
+    func setSnapshot(_ newValue: CampusProductSnapshot) { snapshot = newValue }
     func setManualLoginResult(_ result: ProviderAuthResult?) { manualLoginResult = result }
     func setAutomaticRecoveryResult(_ result: ProviderAuthResult?) { automaticRecoveryResult = result }
     func refresh() -> CampusProductSnapshot {
@@ -973,6 +1060,82 @@ private actor BlockingStabilizationSleeper {
         let waiters = stabilizationWaiters
         stabilizationWaiters.removeAll()
         for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private enum SleepError: Error {
+        case stopFallback
+    }
+}
+
+private actor CancellableStabilizationSleeper {
+    private(set) var waiterCount = 0
+    private(set) var cancelledCount = 0
+    private var released = false
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var waiterThresholdWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var cancelledThresholdWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func sleep(_ duration: Duration) async throws {
+        guard duration == .seconds(10) else {
+            throw SleepError.stopFallback
+        }
+        waiterCount += 1
+        resumeSatisfied(&waiterThresholdWaiters, current: waiterCount)
+        let id = UUID()
+        if !released {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if released || Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        waiters[id] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id: id) }
+            }
+        }
+        if Task.isCancelled {
+            cancelledCount += 1
+            resumeSatisfied(&cancelledThresholdWaiters, current: cancelledCount)
+            throw CancellationError()
+        }
+    }
+
+    func waitUntilWaiters(_ count: Int) async {
+        guard waiterCount < count else { return }
+        await withCheckedContinuation { waiterThresholdWaiters.append((count, $0)) }
+    }
+
+    func waitUntilCancelled(_ count: Int) async {
+        guard cancelledCount < count else { return }
+        await withCheckedContinuation { cancelledThresholdWaiters.append((count, $0)) }
+    }
+
+    func releaseAll() {
+        released = true
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let waiter = waiters.removeValue(forKey: id) {
+            waiter.resume()
+        }
+    }
+
+    private func resumeSatisfied(
+        _ pending: inout [(Int, CheckedContinuation<Void, Never>)],
+        current: Int
+    ) {
+        let ready = pending.filter { $0.0 <= current }
+        pending.removeAll { $0.0 <= current }
+        for (_, waiter) in ready {
             waiter.resume()
         }
     }

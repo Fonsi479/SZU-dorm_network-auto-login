@@ -158,6 +158,8 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
     private var fallbackTask: Task<Void, Never>?
     private var stabilizationTask: Task<Void, Never>?
     private var stabilizationGeneration: UInt64 = 0
+    private var stabilizationStartedNonCampus = false
+    private var stabilizationResetCount = 0
     private var recoveryInProgress = false
     private var pendingRecoveryTrigger: AutomaticRecoveryTrigger?
 
@@ -444,7 +446,12 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
 
     public func networkDidChange() async {
         guard enabled else { return }
-        let stabilizationGeneration = beginStabilization()
+        let previousSnapshot = await controller.currentSnapshot()
+        guard enabled, !Task.isCancelled else { return }
+        let stabilizationGeneration = beginStabilization(
+            allowNonCampusReset: true,
+            previousSnapshot: previousSnapshot
+        )
         await controller.networkChanged()
         guard await waitForStabilization(stabilizationGeneration) else { return }
         if configuration.managesFallbackScheduling {
@@ -703,12 +710,28 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         return .blocked(.dorm, "PROVIDER_BACKING_OFF")
     }
 
-    private func beginStabilization() -> UInt64 {
+    private func beginStabilization(
+        allowNonCampusReset: Bool = false,
+        previousSnapshot: CampusProductSnapshot? = nil
+    ) -> UInt64 {
         stabilizationGeneration &+= 1
         let generation = stabilizationGeneration
-        // Invalidate older event handlers, but keep the first deadline. A burst
-        // during link restoration must not keep pushing recovery into the future.
-        guard stabilizationTask == nil else { return generation }
+        if stabilizationTask != nil {
+            // Keep the first deadline during steady/campus bursts so continuous path
+            // events cannot starve recovery. If stabilization started while off-campus
+            // (ENV_NON_CAMPUS), allow at most one fresh window on a follow-up network
+            // change (e.g. post-disconnect DHCP completion) so login waits properly.
+            guard allowNonCampusReset,
+                  stabilizationStartedNonCampus,
+                  stabilizationResetCount == 0 else {
+                return generation
+            }
+            stabilizationTask?.cancel()
+            stabilizationResetCount = 1
+        } else {
+            stabilizationStartedNonCampus = previousSnapshot.map(Self.isNonCampus) ?? false
+            stabilizationResetCount = 0
+        }
         let delay = automaticRecoveryStabilizationDelay
         let sleep = self.sleep
         stabilizationTask = Task {
@@ -724,6 +747,10 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         return generation
     }
 
+    private static func isNonCampus(_ snapshot: CampusProductSnapshot) -> Bool {
+        snapshot.category == .nonCampus || snapshot.lastErrorCode == "ENV_NON_CAMPUS"
+    }
+
     private func waitForStabilization(_ generation: UInt64) async -> Bool {
         guard let task = stabilizationTask else {
             return generation == stabilizationGeneration
@@ -733,6 +760,8 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
             return false
         }
         stabilizationTask = nil
+        stabilizationStartedNonCampus = false
+        stabilizationResetCount = 0
         return true
     }
 
@@ -746,6 +775,8 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
             return false
         }
         stabilizationTask = nil
+        stabilizationStartedNonCampus = false
+        stabilizationResetCount = 0
         return true
     }
 
@@ -753,6 +784,8 @@ public actor SZUNETEmbeddedRuntime: SZUNETCommandExecuting {
         stabilizationGeneration &+= 1
         stabilizationTask?.cancel()
         stabilizationTask = nil
+        stabilizationStartedNonCampus = false
+        stabilizationResetCount = 0
     }
 }
 

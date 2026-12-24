@@ -61,8 +61,16 @@ public actor CampusProductController {
     private var latestDetection: CampusDetection?
     private var latestStatus: CampusCoordinatorStatus?
     private var lastResult: ProviderAuthResult?
+    private struct InFlightDetection {
+        let id: UUID
+        let generation: UInt64
+        let configuration: CampusProductConfiguration
+        let task: Task<CampusDetection, Never>
+    }
+
     private var statusRefreshInProgress = false
     private var statusRefreshWaiters: [CheckedContinuation<Void, Never>] = []
+    private var inFlightDetection: InFlightDetection?
     private var automaticRecoveryClaimed = false
 
     public init(
@@ -98,11 +106,14 @@ public actor CampusProductController {
         }
         statusRefreshInProgress = true
         defer { finishStatusRefresh() }
-        let detection = await detector.detect(
-            generation: generation,
-            configuration: configuration
+        let currentGeneration = generation
+        let currentConfiguration = configuration
+        let detection = await detectEnvironment(
+            generation: currentGeneration,
+            configuration: currentConfiguration
         )
-        guard detection.context.generation == generation else { return snapshot() }
+        guard detection.context.generation == generation,
+              currentConfiguration == configuration else { return snapshot() }
         let refreshed = await coordinator.status(
             context: detection.context,
             usernames: [
@@ -110,7 +121,8 @@ public actor CampusProductController {
                 .teaching: configuration.accountLabel(for: .teaching),
             ]
         )
-        guard detection.context.generation == generation else { return snapshot() }
+        guard detection.context.generation == generation,
+              currentConfiguration == configuration else { return snapshot() }
         // A refresh that could not acquire the operation lock observed no new session.
         if let code = refreshed.errorCode, ["OPERATION_IN_PROGRESS", "OPERATION_CANCELLED"].contains(code),
            latestStatus != nil {
@@ -144,15 +156,21 @@ public actor CampusProductController {
         if automatic, pauseStore.isPaused {
             return .blocked(.dorm, "PROVIDER_DISABLED")
         }
-        let detection = await detector.detect(
-            generation: generation,
-            configuration: configuration
+        let currentGeneration = generation
+        let currentConfiguration = configuration
+        let detection = await detectEnvironment(
+            generation: currentGeneration,
+            configuration: currentConfiguration
         )
-        latestDetection = detection
         // A manual logout can pause recovery while network detection is suspended.
         if automatic, pauseStore.isPaused {
             return .blocked(.dorm, "PROVIDER_DISABLED")
         }
+        guard detection.context.generation == generation,
+              currentConfiguration == configuration else {
+            return .blocked(requestedProvider ?? .dorm, "ENV_NETWORK_CHANGED")
+        }
+        latestDetection = detection
         guard detection.category == .dorm || detection.category == .teaching else {
             let code = detection.category == .ambiguous ? "ENV_AMBIGUOUS" : "ENV_NON_CAMPUS"
             let result = ProviderAuthResult.blocked(.dorm, code)
@@ -235,6 +253,39 @@ public actor CampusProductController {
         return recovered
     }
 
+    private func detectEnvironment(
+        generation expectedGeneration: UInt64,
+        configuration expectedConfiguration: CampusProductConfiguration
+    ) async -> CampusDetection {
+        if let existing = inFlightDetection {
+            if existing.generation == expectedGeneration,
+               existing.configuration == expectedConfiguration {
+                return await existing.task.value
+            }
+            existing.task.cancel()
+            inFlightDetection = nil
+        }
+        let id = UUID()
+        let detector = self.detector
+        let task = Task {
+            await detector.detect(
+                generation: expectedGeneration,
+                configuration: expectedConfiguration
+            )
+        }
+        inFlightDetection = InFlightDetection(
+            id: id,
+            generation: expectedGeneration,
+            configuration: expectedConfiguration,
+            task: task
+        )
+        let detection = await task.value
+        if inFlightDetection?.id == id {
+            inFlightDetection = nil
+        }
+        return detection
+    }
+
     private func waitForStatusRefreshToFinish() async {
         guard statusRefreshInProgress else { return }
         await withCheckedContinuation { continuation in
@@ -271,10 +322,16 @@ public actor CampusProductController {
                 return result
             }
         }
-        let detection = await detector.detect(
-            generation: generation,
-            configuration: configuration
+        let currentGeneration = generation
+        let currentConfiguration = configuration
+        let detection = await detectEnvironment(
+            generation: currentGeneration,
+            configuration: currentConfiguration
         )
+        guard detection.context.generation == generation,
+              currentConfiguration == configuration else {
+            return .blocked(providerID, "ENV_NETWORK_CHANGED")
+        }
         latestDetection = detection
         let account = configuration.accountLabel(for: providerID)
         let result = await coordinator.logout(
@@ -288,6 +345,8 @@ public actor CampusProductController {
 
     public func networkChanged() async {
         generation &+= 1
+        inFlightDetection?.task.cancel()
+        inFlightDetection = nil
         latestDetection = nil
         latestStatus = nil
         lastResult = nil
@@ -299,6 +358,8 @@ public actor CampusProductController {
         self.configuration = configuration
         await coordinator.updateSettings(configuration.coordinatorSettings)
         await coordinator.clearSafetyState()
+        inFlightDetection?.task.cancel()
+        inFlightDetection = nil
         latestDetection = nil
         latestStatus = nil
         lastResult = nil
@@ -306,6 +367,8 @@ public actor CampusProductController {
 
     public func updateLegacyConfiguration(_ legacy: AppConfiguration) {
         legacyConfigurationUpdater?(legacy)
+        inFlightDetection?.task.cancel()
+        inFlightDetection = nil
         latestDetection = nil
         latestStatus = nil
         lastResult = nil

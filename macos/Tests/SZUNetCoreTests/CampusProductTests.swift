@@ -865,6 +865,95 @@ struct CampusProductTests {
         #expect(await broker.readCount == 1)
     }
 
+    @Test("concurrent refresh and login coalesce onto one in-flight detection")
+    func concurrentDetectionCoalescesSameGeneration() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = CampusProductConfiguration(
+            dorm: .init(enabled: true, accountLabel: "synthetic-user", credentialReference: "dorm-ref")
+        )
+        let store = CampusProviderSettingsStore(fileURL: root.appendingPathComponent("providers.json"))
+        try store.save(configuration)
+        let detector = BlockingCountingDetector()
+        let provider = ProductProviderStub()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [provider],
+            credentialBroker: CountingCredentialBroker(),
+            settings: configuration.coordinatorSettings,
+            authenticationLockURL: root.appendingPathComponent("auth.lock")
+        )
+        let controller = CampusProductController(
+            detector: detector,
+            coordinator: coordinator,
+            settingsStore: store,
+            pauseStore: makePauseStore(root),
+            configuration: configuration
+        )
+
+        let refresh = Task { await controller.refresh() }
+        await detector.waitUntilStarted(generation: 0)
+        let login = Task { await controller.login(requestedProvider: .dorm) }
+        for _ in 0..<10 { await Task.yield() }
+        #expect(await detector.startedGenerations == [0])
+
+        await detector.release(generation: 0, category: .dorm)
+        let snapshot = await refresh.value
+        let result = await login.value
+
+        #expect(snapshot.category == .dorm)
+        #expect(result.outcome == .succeeded)
+        #expect(await detector.startedGenerations == [0])
+    }
+
+    @Test("networkChanged cancels stale in-flight detection and rejects stale login writes")
+    func staleDetectionCannotOverwriteAfterNetworkChange() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = CampusProductConfiguration(
+            dorm: .init(enabled: true, accountLabel: "synthetic-user", credentialReference: "dorm-ref")
+        )
+        let store = CampusProviderSettingsStore(fileURL: root.appendingPathComponent("providers.json"))
+        try store.save(configuration)
+        let detector = BlockingCountingDetector()
+        let broker = CountingCredentialBroker()
+        let coordinator = CampusNetworkCoordinator(
+            providers: [ProductProviderStub()],
+            credentialBroker: broker,
+            settings: configuration.coordinatorSettings,
+            authenticationLockURL: root.appendingPathComponent("auth.lock")
+        )
+        let controller = CampusProductController(
+            detector: detector,
+            coordinator: coordinator,
+            settingsStore: store,
+            pauseStore: makePauseStore(root),
+            configuration: configuration
+        )
+
+        let staleLogin = Task { await controller.login(requestedProvider: .dorm) }
+        await detector.waitUntilStarted(generation: 0)
+        await controller.networkChanged()
+        await detector.waitUntilCancelled(generation: 0)
+        #expect(await detector.cancelledGenerations.contains(0))
+
+        // New generation can start detection immediately without waiting for stale gen 0.
+        let freshRefresh = Task { await controller.refresh() }
+        await detector.waitUntilStarted(generation: 1)
+        await detector.release(generation: 1, category: .dorm)
+        let refreshed = await freshRefresh.value
+        #expect(refreshed.generation == 1)
+        #expect(refreshed.category == .dorm)
+
+        // Release stale gen 0 with .nonCampus — it must not clobber gen 1 snapshot or read creds.
+        await detector.release(generation: 0, category: .nonCampus)
+        let staleResult = await staleLogin.value
+        #expect(staleResult.outcome == .blocked)
+        #expect(staleResult.errorCode == "ENV_NETWORK_CHANGED")
+        #expect(await controller.currentSnapshot().generation == 1)
+        #expect(await controller.currentSnapshot().category == .dorm)
+        #expect(await broker.readCount == 0)
+    }
+
     @Test("manual Teaching logout pauses automatic recovery before dispatch")
     func teachingLogoutPausesAutomation() async throws {
         let root = temporaryRoot()
@@ -1047,6 +1136,71 @@ private actor CountingCredentialBroker: CampusCredentialBroker {
     func openCredential(for providerID: CampusProviderID, username: String) async throws -> CredentialHandle? {
         readCount += 1
         return CredentialHandle("synthetic-only")
+    }
+}
+
+private actor BlockingCountingDetector: CampusEnvironmentDetecting {
+    private(set) var startedGenerations: [UInt64] = []
+    private(set) var cancelledGenerations: Set<UInt64> = []
+    private var startWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
+    private var cancelWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
+    private var releaseWaiters: [UInt64: CheckedContinuation<CampusNetworkCategory, Never>] = [:]
+    private var pendingReleases: [UInt64: CampusNetworkCategory] = [:]
+
+    func detect(
+        generation: UInt64,
+        configuration: CampusProductConfiguration
+    ) async -> CampusDetection {
+        startedGenerations.append(generation)
+        if let waiters = startWaiters.removeValue(forKey: generation) {
+            for waiter in waiters { waiter.resume() }
+        }
+        let category = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if let preReleased = pendingReleases.removeValue(forKey: generation) {
+                    continuation.resume(returning: preReleased)
+                } else {
+                    releaseWaiters[generation] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.markCancelled(generation: generation) }
+        }
+        return CampusDetection(
+            category: category,
+            context: CampusNetworkContext(
+                generation: generation,
+                sourceIP: category == .dorm ? "198.51.100.27" : "",
+                sourceRouteBound: category == .dorm,
+                dormPortalIdentityVerified: category == .dorm
+            ),
+            errorCode: category == .nonCampus ? "ENV_NON_CAMPUS" : nil
+        )
+    }
+
+    func waitUntilStarted(generation: UInt64) async {
+        guard !startedGenerations.contains(generation) else { return }
+        await withCheckedContinuation { startWaiters[generation, default: []].append($0) }
+    }
+
+    func release(generation: UInt64, category: CampusNetworkCategory) {
+        if let waiter = releaseWaiters.removeValue(forKey: generation) {
+            waiter.resume(returning: category)
+        } else {
+            pendingReleases[generation] = category
+        }
+    }
+
+    func waitUntilCancelled(generation: UInt64) async {
+        guard !cancelledGenerations.contains(generation) else { return }
+        await withCheckedContinuation { cancelWaiters[generation, default: []].append($0) }
+    }
+
+    private func markCancelled(generation: UInt64) {
+        cancelledGenerations.insert(generation)
+        if let waiters = cancelWaiters.removeValue(forKey: generation) {
+            for waiter in waiters { waiter.resume() }
+        }
     }
 }
 
