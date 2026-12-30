@@ -476,6 +476,7 @@ class CampusNetworkCoordinator:
     ) -> AuthResult:
         return AuthResult(
             AuthOutcome.BLOCKED, provider_id, error_code=error_code,
+            session_state=getattr(session, "state", SessionState.UNKNOWN),
             online_device_count=getattr(session, "online_device_count", None),
             online_device_limit=getattr(session, "online_device_limit", None),
         )

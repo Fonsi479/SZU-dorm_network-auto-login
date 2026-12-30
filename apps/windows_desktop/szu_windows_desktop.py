@@ -24,6 +24,7 @@ from src.szu_netlogin.rust_core import verify_abi  # noqa: E402
 
 APP_NAME = "SZU Campus Network"
 APP_VERSION = "2.0.0"
+RELEASE_LABEL = "beta.3"
 CONTROL_DISPATCH_ARG = "--szu-netlogin-control"
 
 
@@ -81,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = "self-test" if options.self_test else "review" if options.review else "normal"
     from apps.windows_desktop.webview_host import run_window
 
-    backend = DesktopBackend(APP_VERSION, mode=mode)
+    backend = DesktopBackend(f"{APP_VERSION}-{RELEASE_LABEL}", mode=mode)
     try:
         return run_window(backend.request, mode=mode)
     finally:

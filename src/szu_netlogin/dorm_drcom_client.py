@@ -175,7 +175,9 @@ class DormDrcomClient:
             return LoginResult("failed", "source_ip_unverified", source_ip=source_ip)
         self._bind_source(source_ip)
 
-        arguments: dict[str, Any] = {}
+        # A timeout or 5xx can hide an accepted login. Re-read the portal session
+        # before reporting a failure, as the macOS client does.
+        arguments: dict[str, Any] = {"recover_ambiguous": True}
         try:
             response = self.session.get(
                 login_url,

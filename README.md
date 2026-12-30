@@ -2,15 +2,34 @@
 
 深圳大学校园网本地客户端：保留宿舍区 Dr.COM / ePortal 基线，并新增教学区 SRun Provider。Dorm 与 Teaching 独立启用、独立保存凭据，由唯一 Coordinator 负责环境门控、互斥、取消、退避和 fatal 熔断。
 
+## 快速开始
+
+1. 下载与电脑对应的 ZIP，完整解压到固定的文件夹：
+
+   | 电脑 | 下载 |
+   |---|---|
+   | Windows 10 / 11，大多数电脑 | [x64 版](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/download/windows-v2.0.0-beta.3/SZU-Campus-Network-Windows-x64-v2.0.0-beta.3.zip) |
+   | Windows 11，骁龙等 ARM 电脑 | [ARM64 版](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/download/windows-v2.0.0-beta.3/SZU-Campus-Network-Windows-arm64-v2.0.0-beta.3.zip) |
+   | macOS 13 及以上，Apple 芯片和 Intel | [macOS 版](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/download/macos-v2.0.0-beta.3/SZU-Campus-Network-macOS-v2.0.0-beta.3.zip) |
+
+2. 打开程序。安装包没有商业签名，第一次会被系统拦下：
+   - **Windows**：点“更多信息”，再点“仍要运行”。
+   - **macOS**：先把 `SZU Dorm Login.app` 拖到“应用程序”再打开。被拦下后，到“系统设置 → 隐私与安全性”点“仍要打开”。
+3. 填写校园网账号和密码。Windows 在“宿舍区”设置，macOS 会自动弹出设置窗口。
+4. 打开“开机自启”（Windows）或“登录时启动”（macOS）。之后掉线会自动重连。
+
+程序会留在 Windows 托盘或 macOS 菜单栏。要停止自动重连，请从图标菜单退出。详细步骤见压缩包里的 [`README-CN.txt`](packaging/windows/README-CN.txt)（Windows）或 [`使用说明.txt`](packaging/macos/使用说明.txt)（macOS）。
+
 > 当前 Teaching SRun 仅通过合成向量、离线 Fixture 与本地自动化验证。真实教学区登录、动态 ACID、现场源路由、账号产品后缀以及 SRun 注销均为 `PENDING_CAMPUS_VALIDATION`。Teaching 默认关闭，未证实的注销不会发送请求。
 
 ## 下载与版本
 
-macOS 和 Windows 最新测试版均为 `2.0.0-beta.2`。GitHub 自动生成的 `Source code` 包含完整双平台源码；普通用户应下载与系统对应的 ZIP，而不是源码包。
+macOS 和 Windows 最新测试版均为 `2.0.0-beta.3`。GitHub 自动生成的 `Source code` 包含完整双平台源码；普通用户应下载与系统对应的 ZIP，而不是源码包。
 
 | 版本线 | macOS | Windows | 状态 |
 |---|---|---|---|
-| 2.0 Beta 2 | [`macos-v2.0.0-beta.2`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.2) | [`windows-v2.0.0-beta.2`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.2) | macOS 嵌入式运行时、Windows TypeScript 界面 |
+| 2.0 Beta 3 | [`macos-v2.0.0-beta.3`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.3) | [`windows-v2.0.0-beta.3`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.3) | 修复掉线后重连，Windows 关窗后驻留托盘 |
+| 2.0 Beta 2 | [`macos-v2.0.0-beta.2`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.2) | [`windows-v2.0.0-beta.2`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.2) | 历史候选 |
 | 2.0 Beta 1 | [`macos-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v2.0.0-beta.1) | [`windows-v2.0.0-beta.1`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v2.0.0-beta.1) | 历史候选 |
 | 1.x Legacy | [`macos-v1.1.0`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/macos-v1.1.0) | [`windows-v1.0.0`](https://github.com/Fonsi479/SZU-dorm_network-auto-login/releases/tag/windows-v1.0.0) | Dorm-only 历史归档，不含 v2 安全修复 |
 
@@ -102,7 +121,7 @@ rustup target add x86_64-pc-windows-msvc
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-windows.lock
 .\.venv\Scripts\python.exe scripts\build_windows_exe.py --version 2.0.0
-.\.venv\Scripts\python.exe scripts\build_windows_package.py --version 2.0.0 --release-label beta.2 --architecture x64
+.\.venv\Scripts\python.exe scripts\build_windows_package.py --version 2.0.0 --release-label beta.3 --architecture x64
 ```
 
 ## JSON CLI 契约

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SZUNetCore
 
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
@@ -121,6 +122,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         diagnosticsMenu.addItem(.separator())
         diagnosticsMenu.addItem(actionItem("重置暂停状态", #selector(resetPause)))
         diagnosticsMenu.addItem(actionItem("运行原生自检", #selector(runSelfCheck)))
+        diagnosticsMenu.addItem(.separator())
+        let versionItem = NSMenuItem(
+            title: "版本 \(DiagnosticReportBuilder.releaseVersion)", action: nil, keyEquivalent: ""
+        )
+        versionItem.isEnabled = false
+        diagnosticsMenu.addItem(versionItem)
         diagnosticsItem.submenu = diagnosticsMenu
 
         let probeIntervalMenu = NSMenu(title: "探测间隔")

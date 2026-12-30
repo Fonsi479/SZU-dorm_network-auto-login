@@ -72,7 +72,7 @@ extension AppModel {
 
     func handleNetworkPathRestored() {
         guard networkProbeEnabled else { return }
-        logger.info("检测到系统网络路径恢复，立即补做宿舍网络检查。")
+        logger.info("检测到系统网络路径变化，重新检查校园网状态。")
         automation.cancelProbe()
         isRefreshing = false
         notifyCampusNetworkChangedAndRefresh()

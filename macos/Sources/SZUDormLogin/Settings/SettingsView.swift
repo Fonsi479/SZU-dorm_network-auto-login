@@ -32,6 +32,10 @@ struct SettingsView: View {
         ) async throws -> Void,
         onCancel: @escaping () -> Void
     ) {
+        var configuration = configuration
+        if configuration.user.username == UserConfiguration.placeholder {
+            configuration.user.username = ""
+        }
         _configuration = State(initialValue: configuration)
         _providerConfiguration = State(initialValue: providerConfiguration)
         self.passwordSaved = passwordSaved
@@ -97,11 +101,15 @@ struct SettingsView: View {
     }
 
     private var accountSection: some View {
-        GroupBox("账号与钥匙串") {
+        GroupBox("宿舍网账号") {
             VStack(alignment: .leading, spacing: 10) {
-                field("校园网账号", text: $configuration.user.username)
-                field("钥匙串服务", text: $configuration.security.keychainService)
-                Text("Provider 密码在下方分别保存；此兼容配置不会读取或显示现有密码。")
+                field("校园网账号", text: $configuration.user.username, prompt: "校园卡号")
+                passwordField(
+                    "校园网密码",
+                    text: $dormPassword,
+                    prompt: passwordSaved ? "已保存；留空保持原密码" : "保存到本机钥匙串"
+                )
+                Text("首次使用只需填写这两项，再点“保存”。其他设置可保持默认。保存后程序留在菜单栏，自动检查并登录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -146,11 +154,7 @@ struct SettingsView: View {
                 Toggle("Dorm Dr.COM", isOn: $providerConfiguration.dorm.enabled)
                 field("Dorm 标签", text: $providerConfiguration.dorm.accountLabel)
                 field("Dorm 凭据引用", text: $providerConfiguration.dorm.credentialReference)
-                passwordField(
-                    "Dorm 新密码",
-                    text: $dormPassword,
-                    prompt: passwordSaved ? "已保存；留空保持原密码" : "留空则不修改"
-                )
+                field("钥匙串服务", text: $configuration.security.keychainService)
                 Divider()
                 Toggle("Teaching SRun", isOn: $providerConfiguration.teaching.enabled)
                 field("Teaching 标签", text: $providerConfiguration.teaching.accountLabel)

@@ -28,6 +28,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.runModal()
         }
 
+        // A menu bar app shows no window, so a first launch looks like nothing happened.
+        model.onProvidersLoaded = { [weak self, weak model] in
+            if model?.needsAccountSetup == true { self?.menuBarController?.openSettings() }
+        }
+
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -38,10 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let networkPathObserver = NetworkPathObserver()
         self.networkPathObserver = networkPathObserver
-        networkPathObserver.start { [weak model] isAvailable in
-            if isAvailable {
-                model?.handleNetworkPathRestored()
-            }
+        networkPathObserver.start { [weak model] in
+            model?.handleNetworkPathRestored()
         }
 
         model.start()
@@ -65,6 +68,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Opening the app again while it runs should show something as well.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { menuBarController?.openSettings() }
+        return true
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {

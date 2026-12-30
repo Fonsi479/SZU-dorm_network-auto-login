@@ -166,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copy2(cli_executable, package_root / CLI_EXECUTABLE_NAME)
     shutil.copy2(root / "LICENSE", package_root / "LICENSE.txt")
     for source, destination in (
+        # The BOM in this file lets older Notepad versions detect UTF-8.
+        ("packaging/windows/README-CN.txt", "README-CN.txt"),
         ("SECURITY.md", "SECURITY.txt"),
         ("PRIVACY.md", "PRIVACY.txt"),
         ("CHANGELOG.md", "CHANGELOG.txt"),
@@ -180,9 +182,12 @@ def main(argv: list[str] | None = None) -> int:
         + args.version
         + (f"-{release_label}" if release_label else "")
         + "\n\n"
+        + "Chinese instructions: README-CN.txt\n"
         + "GUI: double-click SZU Campus Network.exe. Python is bundled.\n"
         + "The GUI requires Microsoft Edge WebView2 Evergreen Runtime.\n"
         + "Runtime download: https://developer.microsoft.com/microsoft-edge/webview2/\n"
+        + "Closing the window keeps the app in the notification area.\n"
+        + "To quit, right-click its icon and choose the last item.\n"
         + "JSON CLI: szu-campus-netctl.exe --json reads one JSON object from stdin.\n"
         + "The CLI never accepts passwords in arguments, stdin, environment, or config.\n"
         + "Dorm and Teaching providers are independently controlled; Teaching defaults off.\n"

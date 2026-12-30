@@ -24,6 +24,8 @@ from .coordinator import CampusNetworkCoordinator, CoordinatorSettings
 from .logger import get_logger
 from .password_store import get_provider_password
 from .portal_detect import (
+    CAMPUS_DIRECT_ROUTE,
+    PARTIAL_EGRESS_REASON,
     classify_network_environment,
     probe_campus_egress_direct,
     probe_gateway,
@@ -52,6 +54,9 @@ class EnvironmentSnapshot:
 
 
 _IN_PROCESS_AUTH_LOCK = threading.Lock()
+# Results that say nothing definite about the session. They must not lead to a
+# new login, which could replace a session that still works.
+_UNVERIFIED_EGRESS = frozenset({"source_ip_unverified", "no_test_url", PARTIAL_EGRESS_REASON})
 
 
 class ProcessAuthenticationLock:
@@ -271,12 +276,12 @@ class WindowsCampusService:
         if not self._acquire_lock(self.operation_wait_seconds):
             return AuthResult(AuthOutcome.BLOCKED, "auto", error_code="OPERATION_IN_PROGRESS")
         try:
-            result, session_state = self._recover_automatically_locked()
+            result = self._recover_automatically_locked()
             count = result.online_device_count
             limit = result.online_device_limit
             get_logger().info(
                 "automatic_recovery trigger=host-scheduler session=%s devices=%s/%s outcome=%s result=%s",
-                session_state,
+                result.session_state.value,
                 count if count is not None else "unknown",
                 limit if limit is not None else "unknown",
                 result.outcome.value,
@@ -286,72 +291,56 @@ class WindowsCampusService:
         finally:
             self.process_lock.release()
 
-    def _recover_automatically_locked(self) -> tuple[AuthResult, str]:
+    def _recover_automatically_locked(self) -> AuthResult:
+        """Run one recovery pass in the same order as the macOS controller.
+
+        The ordinary login always runs first. It never opens a credential for an
+        online session, and its completion clears an earlier failure streak.
+        Only an online or unknown Dorm session goes on to the egress probe.
+        """
         config = self.config_loader()
         snapshot = self.detector.detect(config, self.generation)
         _providers, coordinator = self._runtime(config)
-        status = coordinator.status(snapshot.contexts, self._usernames(config))
-        if status.error_code or status.generation != self.generation:
-            code = status.error_code or "ENV_NETWORK_CHANGED"
-            return AuthResult(AuthOutcome.BLOCKED, "auto", error_code=code), "unknown"
-        if is_paused() or not bool((config.get("general") or {}).get("autoDetect", True)):
-            return AuthResult(
-                AuthOutcome.BLOCKED,
-                status.network_context,
-                error_code="OPERATION_CANCELLED",
-            ), "blocked"
-
-        selected = status.providers.get(status.network_context)
-        if selected is None or not selected.enabled:
-            return AuthResult(
-                AuthOutcome.BLOCKED,
-                status.network_context,
-                error_code="ENV_AMBIGUOUS" if status.network_context == "ambiguous" else "ENV_NON_CAMPUS",
-            ), "unknown"
-        session = selected.session
+        usernames = self._usernames(config)
         credential_loaders = self._credential_loaders(config)
+        initial = coordinator.login(
+            snapshot.contexts, usernames, credential_loaders,
+            requested_provider="auto", manual=False,
+        )
+
+        def automatic_enabled() -> bool:
+            return not is_paused() and bool((config.get("general") or {}).get("autoDetect", True))
 
         evidence = {
-            "provider": status.network_context, "state": session.state.value,
-            "enabled": selected.enabled, "error_code": session.error_code,
+            "provider": snapshot.category, "state": initial.session_state.value,
+            "enabled": automatic_enabled(), "error_code": initial.error_code or None,
+            "initial_login": True,
         }
-        decision = core_call("coordinator.automatic_action", evidence)
-        if decision["action"] == "probe_egress":
-            direct = self.direct_egress_probe(config, snapshot.contexts["dorm"].source_ip)
-            if status.generation != self.generation or is_paused():
-                code = "ENV_NETWORK_CHANGED" if status.generation != self.generation else "OPERATION_CANCELLED"
-                return AuthResult(AuthOutcome.BLOCKED, "dorm", error_code=code), session.state.value
-            if direct.route != "campus-direct" or direct.reason in {"source_ip_unverified", "no_test_url"}:
-                evidence["egress"] = "unverified"
-            else:
-                evidence["egress"] = "available" if direct.ok else "unavailable"
-            decision = core_call("coordinator.automatic_action", evidence)
+        if core_call("coordinator.automatic_action", evidence)["action"] != "probe_egress":
+            return initial
 
-        if decision["action"] == "recover":
-            result = coordinator.recover_stale_dorm_session(
-                snapshot.contexts, self._usernames(config), credential_loaders,
+        dorm = snapshot.contexts["dorm"]
+        direct = self.direct_egress_probe(config, dorm.source_ip)
+        if dorm.generation != self.generation:
+            return AuthResult(AuthOutcome.BLOCKED, "dorm", error_code="ENV_NETWORK_CHANGED")
+        if direct.route != CAMPUS_DIRECT_ROUTE or direct.reason in _UNVERIFIED_EGRESS:
+            evidence["egress"] = "unverified"
+        else:
+            evidence["egress"] = "available" if direct.ok else "unavailable"
+        evidence["enabled"] = automatic_enabled()
+        action = core_call("coordinator.automatic_action", evidence)["action"]
+        if action == "recover":
+            return coordinator.recover_stale_dorm_session(
+                snapshot.contexts, usernames, credential_loaders,
             )
-            return result, session.state.value
-        if decision["action"] == "login":
-            result = coordinator.login(
-                snapshot.contexts, self._usernames(config), credential_loaders,
-                requested_provider=status.network_context, manual=False,
-            )
-            return result, session.state.value
-        if decision["action"] == "online":
+        if action == "online":
             return AuthResult(
-                AuthOutcome.UNCHANGED, status.network_context,
+                AuthOutcome.UNCHANGED, "dorm",
                 session_state=SessionState.ONLINE, error_code="SESSION_ONLINE",
-                online_device_count=session.online_device_count,
-                online_device_limit=session.online_device_limit,
-            ), session.state.value
-        return AuthResult(
-            AuthOutcome.BLOCKED,
-            status.network_context,
-            error_code=decision.get("error_code", "INTERNAL_ERROR"),
-            online_device_count=session.online_device_count,
-            online_device_limit=session.online_device_limit,
-        ), session.state.value
+                online_device_count=initial.online_device_count,
+                online_device_limit=initial.online_device_limit,
+            )
+        return initial
 
     def login(self, requested_provider: str = "auto", *, manual: bool = False) -> AuthResult:
         if not self._acquire_lock(self.operation_wait_seconds):

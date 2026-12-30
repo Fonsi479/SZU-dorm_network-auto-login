@@ -29,7 +29,12 @@ from src.szu_netlogin.windows_product import (
     set_process_service_for_testing,
     set_provider_enabled,
 )
-from src.szu_netlogin.portal_detect import InternetProbe, SourceAddressAdapter
+from src.szu_netlogin.portal_detect import (
+    CAMPUS_DIRECT_ROUTE,
+    PARTIAL_EGRESS_REASON,
+    InternetProbe,
+    SourceAddressAdapter,
+)
 from src.szu_netlogin.srun_portal import RequestsSRunTransport
 
 
@@ -199,12 +204,12 @@ class WindowsProductTests(unittest.TestCase):
                 )
                 if index:
                     now[0] = index * 30 - 1
-                    client.session_fact.side_effect = [offline, offline]
+                    client.session_fact.side_effect = [offline]
                     self.assertEqual(service.recover_automatically().error_code, "PROVIDER_BACKING_OFF")
                     self.assertEqual((read.call_count, client.login_with_result.call_count), (index, index))
                 now[0] = index * 30
-                # Read-only status, final session gate, then server confirmation.
-                client.session_fact.side_effect = [offline, offline, online]
+                # One session gate, as on macOS, then server confirmation.
+                client.session_fact.side_effect = [offline, online]
                 result = service.recover_automatically()
                 self.assertEqual(result.outcome, AuthOutcome.SUCCEEDED)
                 self.assertEqual(result.online_device_count, count)
@@ -277,6 +282,82 @@ class WindowsProductTests(unittest.TestCase):
 
         self.assertEqual(result.error_code, "SESSION_ONLINE")
         self.assertEqual((get_password.call_count, provider.login_calls), (0, 0))
+
+    def test_recovery_leaves_the_session_alone_when_egress_is_only_partly_reachable(self):
+        for exact in (True, False, None):
+            with self.subTest(exact=exact):
+                provider = FakeProvider("dorm", session_result=SessionResult(
+                    SessionState.ONLINE, account_match=True, exact_online_record_present=exact,
+                    online_device_count=1, online_device_limit=3,
+                ))
+                direct = Mock(return_value=InternetProbe(
+                    False, PARTIAL_EGRESS_REASON, route=CAMPUS_DIRECT_ROUTE
+                ))
+                service = self.service(
+                    providers={"dorm": provider, "teaching": FakeProvider("teaching")},
+                    direct_egress_probe=direct,
+                )
+                with patch("src.szu_netlogin.windows_product.get_provider_password") as get_password:
+                    result = service.recover_automatically()
+                direct.assert_called_once()
+                self.assertEqual(result.error_code, "SESSION_ONLINE")
+                self.assertEqual((get_password.call_count, provider.login_calls), (0, 0))
+
+    def test_recovery_reads_zero_credentials_when_paused_disabled_or_off_campus(self):
+        manual_only = config()
+        manual_only["general"]["autoDetect"] = False
+        dorm_off = config()
+        dorm_off["providers"]["dorm"]["enabled"] = False
+        for name, paused, configuration, category in (
+            ("paused", True, config(), "dorm"),
+            ("automatic login off", False, manual_only, "dorm"),
+            ("provider off", False, dorm_off, "dorm"),
+            ("off campus", False, config(), "nonCampus"),
+        ):
+            for state in (SessionState.OFFLINE, SessionState.UNKNOWN):
+                with self.subTest(name, state=state):
+                    provider = FakeProvider("dorm", session=state)
+                    direct = Mock(return_value=InternetProbe(False, "timeout", route=CAMPUS_DIRECT_ROUTE))
+                    service = self.service(
+                        configuration, category,
+                        providers={"dorm": provider, "teaching": FakeProvider("teaching")},
+                        direct_egress_probe=direct,
+                    )
+                    with patch("src.szu_netlogin.windows_product.is_paused", return_value=paused), \
+                            patch("src.szu_netlogin.windows_product.get_provider_password") as get_password:
+                        result = service.recover_automatically()
+                    self.assertEqual(result.outcome, AuthOutcome.BLOCKED)
+                    self.assertEqual((get_password.call_count, provider.login_calls), (0, 0))
+
+    def test_an_online_check_clears_an_earlier_failure_streak(self):
+        now = [0.0]
+        provider = FakeProvider("dorm", login_result=AuthResult(
+            AuthOutcome.FAILED, "dorm", error_code="NET_TIMEOUT", retryable=True,
+        ))
+        service = WindowsCampusService(
+            config_loader=config, detector=FakeDetector(), process_lock=FakeProcessLock(),
+            provider_factory=lambda _: {"dorm": provider, "teaching": FakeProvider("teaching")},
+            coordinator_factory=lambda *args, **kwargs: CampusNetworkCoordinator(
+                *args, clock=lambda: now[0], **kwargs
+            ),
+            direct_egress_probe=lambda *_: InternetProbe(True, "ok", route=CAMPUS_DIRECT_ROUTE),
+        )
+
+        def attempts(start, seconds):
+            before, times = provider.login_calls, []
+            for now[0] in range(start, start + seconds, 30):
+                service.recover_automatically()
+                if provider.login_calls != before:
+                    before = provider.login_calls
+                    times.append(now[0] - start)
+            return times
+
+        with patch("src.szu_netlogin.windows_product.get_provider_password", return_value="synthetic"):
+            first = attempts(0, 300)
+            provider.session = SessionState.ONLINE
+            self.assertEqual(attempts(3_000, 600), [])
+            provider.session = SessionState.OFFLINE
+            self.assertEqual(attempts(6_000, 300), first)
 
     def test_recovery_blocks_existing_local_record_but_allows_full_count(self):
         direct = lambda _config, _source: InternetProbe(

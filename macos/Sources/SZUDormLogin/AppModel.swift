@@ -43,6 +43,8 @@ final class AppModel: ObservableObject {
 
     var onResult: ((LoginActionResult, Bool) -> Void)?
     var onConfigurationMigrated: ((URL) -> Void)?
+    /// Called once at launch, when saving settings can no longer replace unread ones.
+    var onProvidersLoaded: (() -> Void)?
 
     let coordinator: LoginCoordinator
     let logger: AppLogger
@@ -105,6 +107,7 @@ final class AppModel: ObservableObject {
                     self?.campusProviderConfiguration = providers
                     self?.autoLoginEnabled = providers.automaticEnabled
                         && !(self?.coordinator.pauseStore.isPaused ?? true)
+                    self?.onProvidersLoaded?()
                 } catch {
                     guard let self else { return }
                     self.statusText = "●  校园网模块初始化失败"

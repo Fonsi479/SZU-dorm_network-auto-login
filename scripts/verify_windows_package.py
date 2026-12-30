@@ -32,6 +32,7 @@ SOURCE_REQUIRED_PATHS = (
     "apps/windows_desktop/webview_host.py",
     "apps/windows_desktop/ui/package.json",
     "apps/windows_desktop/ui/package-lock.json",
+    "packaging/windows/README-CN.txt",
     "packaging/windows/SZUDormLogin.spec",
     "packaging/windows/SZUCampusNetCtl.spec",
     "scripts/build_windows_exe.py",
@@ -282,6 +283,7 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         failures += verify_frozen_assets(root / CLI_EXECUTABLE_NAME, gui=False)
     for relative in (
         "README.txt",
+        "README-CN.txt",
         "SHA256.txt",
         "LICENSE.txt",
         "SECURITY.txt",
@@ -304,6 +306,7 @@ def verify_release(root: Path, *, expected_architecture: str | None = None) -> l
         EXECUTABLE_NAME,
         CLI_EXECUTABLE_NAME,
         "README.txt",
+        "README-CN.txt",
         "SHA256.txt",
         "LICENSE.txt",
         "SECURITY.txt",

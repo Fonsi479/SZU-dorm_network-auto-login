@@ -3,6 +3,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
+
 from src.szu_netlogin.dorm_drcom_client import (
     DORM_ONLINE_DEVICE_LIMIT,
     DormDrcomClient,
@@ -111,8 +113,25 @@ class DormDrcomResponseTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.reason, "password_error")
 
+    @patch("src.szu_netlogin.dorm_drcom_client.time.sleep")
     @patch("src.szu_netlogin.dorm_drcom_client._get_source_ip", return_value="172.24.182.13")
-    def test_login_with_result_classifies_server_uncertain(self, _get_source_ip) -> None:
+    def test_login_accepts_a_verified_session_after_a_lost_response(self, _get_source_ip, _sleep) -> None:
+        online = PortalSessionFact(state="online", account="student-id", ip="172.24.182.13")
+        for name, outcome in (
+            ("timeout", {"side_effect": requests.Timeout("synthetic")}),
+            ("503", {"return_value": _Response("temporary unavailable", status_code=503)}),
+        ):
+            with self.subTest(name):
+                client = DormDrcomClient(_test_config())
+                with patch.object(client.session, "get", **outcome) as get, \
+                        patch.object(client, "session_fact", return_value=online):
+                    result = client.login_with_result("student-id", "password")
+                self.assertEqual(result.status, "success")
+                self.assertEqual(get.call_count, 1)
+
+    @patch("src.szu_netlogin.dorm_drcom_client.time.sleep")
+    @patch("src.szu_netlogin.dorm_drcom_client._get_source_ip", return_value="172.24.182.13")
+    def test_login_with_result_classifies_server_uncertain(self, _get_source_ip, _sleep) -> None:
         client = DormDrcomClient(_test_config())
         with patch.object(
             client.session,

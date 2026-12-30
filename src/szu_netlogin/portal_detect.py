@@ -28,6 +28,11 @@ DEFAULT_TEST_URLS = (
 )
 DEFAULT_CAMPUS_SOURCE_NETWORKS = ("172.16.0.0/12",)
 MIN_SUCCESSFUL_PROBES = 2
+CAMPUS_DIRECT_ROUTE = "campus-direct"
+# One reachable site proves the session still passes traffic. It is neither a
+# confirmed outage nor full connectivity, so recovery must leave it alone.
+PARTIAL_EGRESS_REASON = "partial_external_reachability"
+DEFAULT_GATEWAY_HOST = "172.30.255.42"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36"
@@ -163,7 +168,7 @@ def probe_campus_egress_direct(
     both HTTP and HTTPS sockets to the source IP selected for the Dorm portal.
     """
     if not source_ip or not is_campus_source_ip(config, source_ip):
-        return InternetProbe(False, "source_ip_unverified", route="campus-direct")
+        return InternetProbe(False, "source_ip_unverified", route=CAMPUS_DIRECT_ROUTE)
     timeout = timeout_seconds if timeout_seconds is not None else _get_timeout_seconds(config)
     session = _build_session(source_ip, trust_env=False)
     try:
@@ -171,13 +176,27 @@ def probe_campus_egress_direct(
             session,
             _get_test_urls(config),
             timeout,
-            route="campus-direct",
+            route=CAMPUS_DIRECT_ROUTE,
             source_ip="",
             log_failure=False,
             log_details=False,
         )
     finally:
         session.close()
+
+
+def current_route_source() -> str:
+    """Return the local address the system would use to reach the Dorm gateway.
+
+    Connecting a UDP socket only consults the routing table and sends no
+    packet, so this is cheap enough to poll for network changes.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((DEFAULT_GATEWAY_HOST, 801))
+            return str(probe.getsockname()[0])
+    except OSError:
+        return ""
 
 
 def classify_network_environment(
@@ -353,6 +372,9 @@ def _probe_urls(
         failures.append(f"{_url_label(url)}=http_{response.status_code}")
 
     reason = "; ".join(failures) if failures else "no_test_url"
+    if route == CAMPUS_DIRECT_ROUTE and successful_hosts and not portal_redirect:
+        logger.info("校园网出口检测：部分可用 route=%s evidence=one_host_reachable", route)
+        return InternetProbe(False, PARTIAL_EGRESS_REASON, route=route)
     if log_failure:
         _log_probe_failure(route, source_ip, reason)
     return InternetProbe(False, reason, portal_redirect=portal_redirect, route=route)
@@ -458,7 +480,7 @@ def _get_gateway_hosts(config: dict[str, Any] | None) -> list[str]:
     hosts = ((config or {}).get("network") or {}).get("dorm_gateway_hosts") or []
     if isinstance(hosts, str):
         hosts = [hosts]
-    return [str(host) for host in hosts] or ["172.30.255.42"]
+    return [str(host) for host in hosts] or [DEFAULT_GATEWAY_HOST]
 
 
 def _get_campus_wifi_names(config: dict[str, Any] | None) -> set[str]:

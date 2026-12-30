@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import SZUNetCore
 
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
@@ -58,7 +59,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        created.title = "SZU Dorm Login 设置"
+        created.title = "SZU Dorm Login 设置 · \(DiagnosticReportBuilder.releaseVersion)"
         created.minSize = NSSize(width: 580, height: 600)
         created.isReleasedWhenClosed = false
         let frameName = "SZUDormLoginSettingsWindow"

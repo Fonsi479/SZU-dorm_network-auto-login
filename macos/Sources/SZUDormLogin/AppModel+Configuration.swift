@@ -197,6 +197,14 @@ extension AppModel {
         }
     }
 
+    /// True until the user has entered any campus account.
+    var needsAccountSetup: Bool {
+        let username = configuration.user.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (username.isEmpty || username == UserConfiguration.placeholder)
+            && campusProviderConfiguration.dorm.accountLabel.isEmpty
+            && campusProviderConfiguration.teaching.accountLabel.isEmpty
+    }
+
     func loadConfiguration() {
         do {
             let result = try coordinator.configurationStore.load()

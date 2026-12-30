@@ -102,6 +102,7 @@ class DesktopBackendTests(unittest.TestCase):
         self.service.status.return_value = snapshot()
         self.service.recover_automatically.return_value = AuthResult(AuthOutcome.UNCHANGED, "dorm")
         self.now = [100.0]
+        self.route = "172.24.1.2"
         self.fake_log = Mock()
         for name, value in (
             ("credential_backend_status", (True, "Windows 凭据管理器")),
@@ -115,6 +116,7 @@ class DesktopBackendTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.backend = desktop.DesktopBackend(
             entry.APP_VERSION, service=self.service, config_path=self.config_path, clock=lambda: self.now[0],
+            route_source=lambda: self.route,
         )
         self.addCleanup(self.backend.close)
 
@@ -193,6 +195,63 @@ class DesktopBackendTests(unittest.TestCase):
             release.set()
             worker.join(3)
         self.assertFalse(worker.is_alive())
+
+    def tick(self, seconds: int = 1) -> int:
+        """Run one watchdog tick per second and return the recoveries started."""
+        before = self.service.recover_automatically.call_count
+        for _ in range(seconds):
+            self.now[0] += 1
+            self.backend._watchdog_tick()
+        return self.service.recover_automatically.call_count - before
+
+    def test_failed_checks_repeat_every_thirty_seconds_and_log_once(self) -> None:
+        self.service.status.return_value = snapshot("dorm", "online")
+        self.service.recover_automatically.return_value = AuthResult(
+            AuthOutcome.BLOCKED, "dorm", error_code="NET_CAMPUS_EGRESS_UNAVAILABLE",
+        )
+        self.tick(10)
+        logged = len(self.backend.state()["logs"])
+        self.assertEqual(self.tick(600), 20)
+        self.assertEqual(len(self.backend.state()["logs"]), logged)
+
+    def test_new_route_waits_ten_seconds_then_recovers_once(self) -> None:
+        self.tick(20)
+        self.service.network_changed.assert_not_called()
+        self.route = "172.24.9.9"
+        self.assertEqual(self.tick(10), 0)
+        self.service.network_changed.assert_called_once_with()
+        self.assertEqual(self.tick(1), 1)
+        self.assertEqual(self.tick(20), 0)
+
+    def test_route_changes_during_the_wait_do_not_extend_it(self) -> None:
+        self.tick(20)
+        for self.route in ("172.24.9.1", "172.24.9.2"):
+            self.assertEqual(self.tick(5), 0)
+        self.assertEqual(self.tick(1), 1)
+        self.assertEqual(self.service.network_changed.call_count, 2)
+
+    def test_the_wait_starts_when_a_lost_route_returns(self) -> None:
+        self.tick(20)
+        self.service.status.return_value = snapshot("nonCampus", "unknown")
+        self.route = ""
+        self.assertEqual(self.tick(60), 0)
+        self.service.status.return_value = snapshot()
+        self.route = "172.24.1.2"
+        self.assertEqual(self.tick(10), 0)
+        self.assertEqual(self.tick(1), 1)
+
+    def test_resume_from_sleep_waits_without_reporting_a_network_change(self) -> None:
+        self.tick(20)
+        self.now[0] += 3_600
+        self.assertEqual(self.tick(10), 0)
+        self.assertEqual(self.tick(1), 1)
+        self.service.network_changed.assert_not_called()
+
+    def test_a_long_manual_operation_is_not_a_resume(self) -> None:
+        self.tick(20)
+        with self.backend._operation:
+            self.assertEqual(self.tick(30), 0)
+        self.assertEqual(self.tick(1), 1)
 
     def test_close_cancels_operations_and_rejects_further_commands(self) -> None:
         self.backend.close()

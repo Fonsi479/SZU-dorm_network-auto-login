@@ -128,10 +128,18 @@ public final class DiagnosticReportBuilder {
     }
 
     private static var versionDescription: String {
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"
+        return "\(releaseVersion) (\(build))"
+    }
+
+    /// The version users see and report, such as `2.0.0-beta.3`.
+    public static var releaseVersion: String {
         let dictionary = Bundle.main.infoDictionary
         let version = dictionary?["CFBundleShortVersionString"] as? String ?? "开发版"
-        let build = dictionary?["CFBundleVersion"] as? String ?? "-"
-        return "\(version) (\(build))"
+        guard let label = dictionary?["SZUNETReleaseLabel"] as? String, !label.isEmpty else {
+            return version
+        }
+        return "\(version)-\(label)"
     }
 
     private static var architecture: String {

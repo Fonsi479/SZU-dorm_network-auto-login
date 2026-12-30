@@ -18,12 +18,18 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::instance::Instance;
+use crate::tray::{Command, Tray};
 use crate::{
-    attach_window, drain_messages, mark_closing, post, Callback, DISPATCH_ERROR, RUNTIME_MISSING,
-    SETUP_ERROR, STARTUP_TIMEOUT, WINDOW_ERROR, WM_BRIDGE_RESPONSE,
+    attach_window, drain_messages, is_closing, mark_closing, post, Callback, DISPATCH_ERROR,
+    RENDERER_ERROR, RUNTIME_MISSING, SETUP_ERROR, STARTUP_TIMEOUT, WINDOW_ERROR,
+    WM_BRIDGE_RESPONSE, WM_REVEAL, WM_TRAY,
 };
 
 const CLASS: PCWSTR = w!("SZUNET-WebView2");
+// A separate name keeps a second launch from finding a review or self-test window.
+const RESIDENT_CLASS: PCWSTR = w!("SZUNET-Desktop");
+const HIDDEN_EVENT: PCWSTR = w!(r#"{"event":"hidden"}"#);
 const TITLE: PCWSTR = w!("SZU 校园网");
 const FRAME_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
 const STARTUP_TIMER: usize = 1;
@@ -49,6 +55,9 @@ pub(crate) struct Window {
     ready: Cell<bool>,
     destroyed: Cell<bool>,
     result: Cell<i32>,
+    /// Present only for the resident client.
+    tray: Option<Tray>,
+    renderer_lost: Cell<bool>,
 }
 
 impl Window {
@@ -77,12 +86,95 @@ impl Window {
             return;
         }
         self.ready.set(true);
+        let _ = unsafe { KillTimer(Some(self.hwnd), STARTUP_TIMER) };
+        self.focus_view();
+        if let Some(tray) = &self.tray {
+            tray.show();
+        }
+    }
+
+    fn focus_view(&self) {
+        let controller = self.controller.borrow().clone();
+        if let Some(controller) = controller.filter(|_| self.is_shown()) {
+            let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        }
+    }
+
+    fn is_shown(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+    }
+
+    /// Hide the window but keep the process and its automatic recovery running.
+    /// Returns false when the window must really close.
+    fn hide_to_tray(&self) -> bool {
+        if !self.ready.get() || self.result.get() != 0 || is_closing() {
+            return false;
+        }
+        // Without an icon the user could not find or stop a hidden program.
+        let Some(tray) = self.tray.as_ref().filter(|tray| tray.show()) else {
+            return false;
+        };
+        let controller = self.controller.borrow().clone();
+        if let Some(controller) = controller {
+            // Closing the window used to discard a half-typed password. Keep that.
+            let _ = unsafe {
+                controller
+                    .CoreWebView2()
+                    .and_then(|view| view.PostWebMessageAsJson(HIDDEN_EVENT))
+            };
+        }
+        let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        let _ = self.sync_viewport();
+        tray.hint_once();
+        true
+    }
+
+    fn reveal(&self) {
+        if self.destroyed.get() || self.result.get() != 0 {
+            return;
+        }
+        if self.renderer_lost.get() {
+            // The host opens a fresh window for this result.
+            self.fail(RENDERER_ERROR);
+            return;
+        }
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), STARTUP_TIMER);
-            let controller = self.controller.borrow().clone();
-            if let Some(controller) = controller.filter(|_| !IsIconic(self.hwnd).as_bool()) {
-                let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-            }
+            let command = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, command);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        if self.sync_viewport().is_err() {
+            self.fail(RENDERER_ERROR);
+            return;
+        }
+        self.focus_view();
+    }
+
+    /// A hidden window does not need its renderer, so recovery keeps running and
+    /// the failure waits until the user opens the window again.
+    pub(crate) fn renderer_failed(&self) {
+        let hidden = !unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        if hidden && self.tray.is_some() && self.ready.get() {
+            self.renderer_lost.set(true);
+        } else {
+            self.fail(RENDERER_ERROR);
+        }
+    }
+
+    /// Put the icon back after Explorer restarts.
+    fn restore_tray(&self, event: u32) {
+        let Some(tray) = &self.tray else { return };
+        if event != tray.taskbar_created || event == 0 || !self.ready.get() {
+            return;
+        }
+        // Explorer also sends this on a display change, with the icon still there.
+        tray.remove();
+        if !tray.show() && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.reveal();
         }
     }
 
@@ -94,15 +186,15 @@ impl Window {
     }
 
     fn sync_viewport(&self) -> Result<()> {
+        if self.renderer_lost.get() {
+            return Ok(());
+        }
         let controller = self.controller.borrow().clone();
         if let Some(controller) = controller {
             let mut bounds = RECT::default();
             unsafe {
                 GetClientRect(self.hwnd, &mut bounds)?;
-                if IsIconic(self.hwnd).as_bool()
-                    || bounds.right <= bounds.left
-                    || bounds.bottom <= bounds.top
-                {
+                if !self.is_shown() || bounds.right <= bounds.left || bounds.bottom <= bounds.top {
                     return controller.SetIsVisible(false);
                 }
                 controller.SetBounds(bounds)?;
@@ -121,6 +213,9 @@ impl Window {
 
     fn flush_responses(&self) -> Result<()> {
         let pending = drain_messages();
+        if self.renderer_lost.get() {
+            return Ok(());
+        }
         let controller = self.controller.borrow().clone();
         if let Some(controller) = controller {
             unsafe {
@@ -165,38 +260,47 @@ impl Drop for Sta {
     }
 }
 
-struct WindowClass(HINSTANCE);
+struct WindowClass {
+    instance: HINSTANCE,
+    name: PCWSTR,
+    icon: HICON,
+}
 
 impl WindowClass {
-    fn register() -> Result<Self> {
+    fn register(name: PCWSTR) -> Result<Self> {
         unsafe {
             let module = GetModuleHandleW(None)?;
             let instance = HINSTANCE(module.0);
+            // MAKEINTRESOURCEW: LoadIconW interprets 1 as a resource ID.
+            let icon = LoadIconW(Some(instance), PCWSTR(std::ptr::with_exposed_provenance(1)))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
             let class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance,
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                // MAKEINTRESOURCEW: LoadIconW interprets 1 as a resource ID.
-                hIcon: LoadIconW(Some(instance), PCWSTR(std::ptr::with_exposed_provenance(1)))
-                    .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
-                lpszClassName: CLASS,
+                hIcon: icon,
+                lpszClassName: name,
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
                 return Err(Error::from_thread());
             }
-            Ok(Self(instance))
+            Ok(Self {
+                instance,
+                name,
+                icon,
+            })
         }
     }
 }
 
 impl Drop for WindowClass {
     fn drop(&mut self) {
-        let _ = unsafe { UnregisterClassW(CLASS, Some(self.0)) };
+        let _ = unsafe { UnregisterClassW(self.name, Some(self.instance)) };
     }
 }
 
-pub(crate) fn run(html: &[u8], profile: &str, callback: Callback) -> i32 {
+pub(crate) fn run(html: &[u8], profile: &str, callback: Callback, resident: bool) -> i32 {
     // WebView2 gives environment overrides precedence over the arguments set
     // by the application, including options that start remote debugging.
     if WEBVIEW_OVERRIDES
@@ -205,17 +309,22 @@ pub(crate) fn run(html: &[u8], profile: &str, callback: Callback) -> i32 {
     {
         return SETUP_ERROR;
     }
+    let class_name = if resident { RESIDENT_CLASS } else { CLASS };
+    let _instance = match resident.then(|| Instance::claim(class_name)).transpose() {
+        Ok(instance) => instance,
+        Err(code) => return code,
+    };
     let Ok(_sta) = Sta::init() else {
         return WINDOW_ERROR;
     };
-    let Ok(class) = WindowClass::register() else {
+    let Ok(class) = WindowClass::register(class_name) else {
         return WINDOW_ERROR;
     };
     let initial_bounds = window_bounds(900, 660, unsafe { GetDpiForSystem() });
     let Ok(hwnd) = (unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            CLASS,
+            class.name,
             TITLE,
             FRAME_STYLE,
             CW_USEDEFAULT,
@@ -224,7 +333,7 @@ pub(crate) fn run(html: &[u8], profile: &str, callback: Callback) -> i32 {
             initial_bounds.bottom - initial_bounds.top,
             None,
             None,
-            Some(class.0),
+            Some(class.instance),
             None,
         )
     }) else {
@@ -250,6 +359,8 @@ pub(crate) fn run(html: &[u8], profile: &str, callback: Callback) -> i32 {
         ready: Cell::new(false),
         destroyed: Cell::new(false),
         result: Cell::new(0),
+        tray: resident.then(|| Tray::new(hwnd, class.icon)),
+        renderer_lost: Cell::new(false),
     });
     CURRENT.with(|current| *current.borrow_mut() = Some(Rc::clone(&state)));
     if unsafe { SetTimer(Some(hwnd), STARTUP_TIMER, STARTUP_MILLISECONDS, None) } == 0 {
@@ -468,20 +579,52 @@ unsafe extern "system" fn window_proc(
                 }
             }
         }
-        WM_CLOSE => {
-            mark_closing();
+        WM_REVEAL => {
             if let Some(state) = state {
-                state.close_controller();
+                state.reveal();
             }
-            let _ = unsafe { DestroyWindow(hwnd) };
         }
+        WM_TRAY => {
+            if let Some(state) = state {
+                let command = state.tray.as_ref().and_then(|t| t.command(wparam, lparam));
+                // The menu pumps messages, so the window may be gone by now.
+                match command.filter(|_| !state.destroyed.get()) {
+                    Some(Command::Open) => state.reveal(),
+                    Some(Command::Quit) => close_window(hwnd, Some(&state)),
+                    None => {}
+                }
+            }
+        }
+        WM_CLOSE => {
+            if !state.as_ref().is_some_and(|state| state.hide_to_tray()) {
+                close_window(hwnd, state.as_deref());
+            }
+        }
+        // Sign-out and shutdown end the program instead of hiding it.
+        WM_ENDSESSION if wparam.0 != 0 => close_window(hwnd, state.as_deref()),
         WM_DESTROY => {
             if let Some(state) = state {
                 mark_closing();
                 state.destroyed.set(true);
+                if let Some(tray) = &state.tray {
+                    tray.remove();
+                }
             }
         }
-        _ => return unsafe { DefWindowProcW(hwnd, event, wparam, lparam) },
+        _ => {
+            if let Some(state) = state {
+                state.restore_tray(event);
+            }
+            return unsafe { DefWindowProcW(hwnd, event, wparam, lparam) };
+        }
     }
     LRESULT(0)
+}
+
+fn close_window(hwnd: HWND, state: Option<&Window>) {
+    mark_closing();
+    if let Some(state) = state {
+        state.close_controller();
+    }
+    let _ = unsafe { DestroyWindow(hwnd) };
 }

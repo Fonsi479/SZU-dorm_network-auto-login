@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import plistlib
+import re
 import struct
 import tempfile
 import unittest
@@ -8,6 +10,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
+from apps.windows_desktop import szu_windows_desktop as entry
 from scripts.build_windows_exe import _write_version_info
 from scripts.build_macos_release import normalize_release_label as normalize_macos_release_label
 from scripts.build_windows_package import (
@@ -54,6 +57,24 @@ def write_release_checksums(root: Path) -> None:
 
 
 class WindowsPackagingTests(unittest.TestCase):
+    def test_every_release_surface_names_the_same_version(self):
+        root = Path(__file__).resolve().parents[1]
+        full = f"{entry.APP_VERSION}-{entry.RELEASE_LABEL}"
+        with (root / "macos/Resources/Info.plist").open("rb") as handle:
+            plist = plistlib.load(handle)
+        self.assertEqual(f"{plist['CFBundleShortVersionString']}-{plist['SZUNETReleaseLabel']}", full)
+        changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertEqual(re.search(r"^## (\S+)", changelog, flags=re.MULTILINE).group(1), full)
+        for path, pattern in (
+            (".github/workflows/macos-swift.yml", r"--release-label (\S+)|-v2\.0\.0-(beta\.\d+)"),
+            (".github/workflows/windows-ci.yml", r"--release-label (\S+)|-v2\.0\.0-(beta\.\d+)"),
+            ("README.md", r"releases/download/\w+-v2\.0\.0-(beta\.\d+)/"),
+        ):
+            with self.subTest(path):
+                text = (root / path).read_text(encoding="utf-8")
+                labels = {"".join(match.groups("")) for match in re.finditer(pattern, text)}
+                self.assertEqual(labels, {entry.RELEASE_LABEL})
+
     def test_release_labels_are_explicit_and_cannot_impersonate_local(self):
         for normalize in (normalize_macos_release_label, normalize_windows_release_label):
             self.assertEqual(normalize(None), "")
@@ -155,6 +176,7 @@ class WindowsPackagingTests(unittest.TestCase):
                 synthetic_pe(subsystem=3)
             )
             (root / "README.txt").write_text("ASCII release instructions\n", encoding="ascii")
+            (root / "README-CN.txt").write_text("使用说明\n", encoding="utf-8-sig")
             (root / "LICENSE.txt").write_text("MIT\n", encoding="ascii")
             (root / "SECURITY.txt").write_text("security\n", encoding="ascii")
             (root / "PRIVACY.txt").write_text("privacy\n", encoding="ascii")

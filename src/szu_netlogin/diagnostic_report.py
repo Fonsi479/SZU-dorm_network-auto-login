@@ -27,20 +27,21 @@ LAUNCHAGENT_ERR_LOG = Path.home() / "Library" / "Logs" / "szu-netlogin" / "launc
 REPORT_LOG_LINES = 80
 
 
-def create_diagnostic_report() -> Path:
+def create_diagnostic_report(client_version: str = "") -> Path:
     report_dir = PROJECT_ROOT / "logs"
     report_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     report_path = report_dir / f"diagnostic-report-{timestamp}.txt"
-    _write_private_report(report_path, build_diagnostic_report())
+    _write_private_report(report_path, build_diagnostic_report(client_version))
     return report_path
 
 
-def build_diagnostic_report() -> str:
+def build_diagnostic_report(client_version: str = "") -> str:
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
     lines: list[str] = [
         "SZU Dorm NetLogin 诊断报告",
         f"生成时间：{timestamp}",
+        f"客户端版本：{client_version or '未提供'}",
         "",
         "== 项目与配置 ==",
         f"项目目录：{PROJECT_ROOT}",

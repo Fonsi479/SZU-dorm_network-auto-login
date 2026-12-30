@@ -156,7 +156,7 @@ pub(crate) fn configure(
                             | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                             | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
                     ) {
-                        state.fail(RENDERER_ERROR);
+                        state.renderer_failed();
                     }
                 }
                 Ok(())

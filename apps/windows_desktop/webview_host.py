@@ -8,6 +8,8 @@ import os
 import sys
 import tempfile
 import threading
+import time
+import webbrowser
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -17,6 +19,12 @@ from typing import Any
 Handler = Callable[[str, dict[str, Any]], dict[str, Any]]
 MAX_MESSAGE = 64 * 1024
 _MESSAGE_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
+ALREADY_RUNNING = 2
+RUNTIME_MISSING = 4
+RENDERER_FAILED = 7
+SHOWN_EXISTING = 9
+RENDERER_RESTART_SECONDS = 60
+WEBVIEW2_DOWNLOAD_URL = "https://developer.microsoft.com/microsoft-edge/webview2/#download"
 
 
 def _resource_dir() -> Path:
@@ -126,14 +134,57 @@ def _startup_error(message: str, mode: str) -> int:
     return 1
 
 
-def _run(html: bytes, dll: ctypes.CDLL, profile: Path, handler: Handler, mode: str) -> int:
-    profile.mkdir(parents=True, exist_ok=True)
-    dll.szu_ui_run.argtypes = [ctypes.c_char_p, ctypes.c_char_p, _MESSAGE_CALLBACK]
+def _offer_webview2_download(mode: str) -> int:
+    message = "电脑缺少显示窗口所需的 Microsoft Edge WebView2 Runtime。"
+    if mode != "normal" or os.name != "nt":
+        return _startup_error(message, mode)
+    # Yes/No buttons with an information icon. The return value 6 means Yes.
+    question = message + "\n\n是否打开微软官方下载页面？安装后请重新打开校园网。"
+    if ctypes.windll.user32.MessageBoxW(None, question, "校园网", 0x04 | 0x40) == 6:
+        webbrowser.open(WEBVIEW2_DOWNLOAD_URL)
+    return 1
+
+
+def load_library(assets: Path) -> ctypes.CDLL:
+    dll = ctypes.CDLL(str(assets / "szu_webview.dll"))
+    dll.szu_ui_run.argtypes = [ctypes.c_char_p, ctypes.c_char_p, _MESSAGE_CALLBACK, ctypes.c_int]
     dll.szu_ui_run.restype = ctypes.c_int
     dll.szu_ui_post.argtypes = [ctypes.c_char_p]
     dll.szu_ui_post.restype = ctypes.c_int
     dll.szu_ui_close.argtypes = []
     dll.szu_ui_close.restype = None
+    return dll
+
+
+def _run(html: bytes, dll: ctypes.CDLL, profile: Path, handler: Handler, mode: str) -> int:
+    profile.mkdir(parents=True, exist_ok=True)
+    while True:
+        started = time.monotonic()
+        code, rendered = show_window(html, dll, profile, handler, mode)
+        # Recovery runs in this process, so a crashed page must not end it. A page
+        # that keeps crashing right after it opens is reported instead.
+        if (
+            mode != "normal" or code != RENDERER_FAILED or not rendered
+            or time.monotonic() - started < RENDERER_RESTART_SECONDS
+        ):
+            break
+    if code == SHOWN_EXISTING:
+        return 0
+    if code == ALREADY_RUNNING:
+        return _startup_error("校园网已在运行，但无法显示窗口。请从系统托盘打开。", mode)
+    if code == RUNTIME_MISSING:
+        return _offer_webview2_download(mode)
+    if code:
+        return _startup_error(f"校园网窗口未能启动（WebView2 错误 {code}）。", mode)
+    if mode == "self-test" and not rendered:
+        return _startup_error("TypeScript 界面未完成离线状态检查。", mode)
+    return 0
+
+
+def show_window(
+    html: bytes, dll: ctypes.CDLL, profile: Path, handler: Handler, mode: str,
+) -> tuple[int, bool]:
+    """Run one native window. Return its exit code and whether its page rendered."""
     rendered = threading.Event()
 
     def on_ready() -> None:
@@ -149,18 +200,12 @@ def _run(html: bytes, dll: ctypes.CDLL, profile: Path, handler: Handler, mode: s
         deadline.daemon = True
         deadline.start()
     try:
-        code = dll.szu_ui_run(html, str(profile).encode("utf-8"), callback)
+        code = dll.szu_ui_run(html, str(profile).encode("utf-8"), callback, int(mode == "normal"))
     finally:
         if deadline:
             deadline.cancel()
         bridge.close()
-    if code == 4:
-        return _startup_error("需要 Microsoft Edge WebView2 Runtime。请安装与 Windows 兼容的 Evergreen Runtime，然后重新打开校园网。", mode)
-    if code:
-        return _startup_error(f"校园网窗口未能启动（WebView2 错误 {code}）。", mode)
-    if mode == "self-test" and not rendered.is_set():
-        return _startup_error("TypeScript 界面未完成离线状态检查。", mode)
-    return 0
+    return code, rendered.is_set()
 
 
 def run_window(on_request: Handler, *, mode: str = "normal") -> int:
@@ -169,7 +214,7 @@ def run_window(on_request: Handler, *, mode: str = "normal") -> int:
     assets = _resource_dir()
     try:
         html = (assets / "ui/index.html").read_bytes()
-        dll = ctypes.CDLL(str(assets / "szu_webview.dll"))
+        dll = load_library(assets)
         run = partial(_run, html, dll, handler=on_request, mode=mode)
         if mode in {"self-test", "review"}:
             with tempfile.TemporaryDirectory(prefix="szu-webview-", ignore_cleanup_errors=True) as folder:

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,7 @@ from src.szu_netlogin.diagnostic_report import create_diagnostic_report
 from src.szu_netlogin.logger import LOG_FILE, get_logger
 from src.szu_netlogin.password_store import credential_backend_status, set_provider_password
 from src.szu_netlogin.platform_paths import open_path_with_default_app, run_subprocess_hidden
+from src.szu_netlogin.portal_detect import current_route_source
 from src.szu_netlogin.state import describe_pause_state, is_paused
 from src.szu_netlogin.windows_product import (
     WindowsCampusService, get_process_service, set_provider_account, set_provider_enabled,
@@ -31,7 +33,14 @@ from src.szu_netlogin.windows_product import (
 STATUS_REFRESH_SECONDS = 30
 WATCHDOG_INTERVAL_SECONDS = 1
 AUTO_LOGIN_INITIAL_DELAY_SECONDS = 5
-AUTO_LOGIN_BACKOFF_SECONDS = (120, 300, 600, 900)
+# The shared core owns the login cooldown, failure backoff and fatal fuse. A second
+# backoff here would delay the read-only checks that notice a dropped session, so
+# every outcome is checked again at the normal interval, as on macOS.
+AUTO_LOGIN_RETRY_SECONDS = (STATUS_REFRESH_SECONDS,)
+# Logging in while an adapter is still settling fails and starts a cooldown of two
+# minutes or more. Wait once after a new route or a resume, as on macOS.
+NETWORK_SETTLE_SECONDS = 10
+RESUME_GAP_SECONDS = 10
 USERNAME_PLACEHOLDER = "你的校园卡号，不要写密码"
 STARTUP_LINK_NAME = "SZU Campus Network.lnk"
 MAX_LOG_LINES = 80
@@ -386,9 +395,11 @@ class DesktopBackend:
         service: WindowsCampusService | None = None,
         config_path: Path = DEFAULT_CONFIG_PATH,
         clock=time.monotonic,
+        route_source: Callable[[], str] = current_route_source,
     ) -> None:
         self._mode = mode
         self._clock = clock
+        self._route_source = route_source
         self._config_path = config_path
         self._service = (service or get_process_service()) if mode == "normal" else None
         self._state_lock = threading.Lock()
@@ -397,10 +408,14 @@ class DesktopBackend:
         self._watchdog: threading.Thread | None = None
         self._next_refresh = clock() + 0.1
         self._last_transition: str | None = None
+        self._last_route: str | None = None
+        self._last_tick = clock()
+        self._settle_until: float | None = None
+        self._last_recovery_code: str | None = None
         self._status: dict[str, Any] | None = None
         self._logs: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._schedule = AutoLoginBackoff(
-            AUTO_LOGIN_BACKOFF_SECONDS,
+            AUTO_LOGIN_RETRY_SECONDS,
             AUTO_LOGIN_INITIAL_DELAY_SECONDS,
             clock=clock,
         )
@@ -540,16 +555,21 @@ class DesktopBackend:
             self._watchdog_tick()
 
     def _watchdog_tick(self) -> None:
-        if self._closed.is_set() or not self._operation.acquire(blocking=False):
+        if self._closed.is_set():
+            return
+        if not self._operation.acquire(blocking=False):
+            # A long manual operation is not a resume from sleep.
+            self._last_tick = self._clock()
             return
         try:
             if self._closed.is_set():
                 return
+            settling = self._network_settling()
             if self._clock() >= self._next_refresh:
                 refreshed = self._refresh()
                 if not refreshed["success"] and not self._closed.is_set():
                     self._add_log(refreshed["message"], refreshed["code"])
-            if self._closed.is_set() or not self._status or is_paused():
+            if settling or self._closed.is_set() or not self._status or is_paused():
                 return
             if should_start_auto_login(self._status) and self._schedule.consume_if_due():
                 self._recover_automatically()
@@ -558,7 +578,36 @@ class DesktopBackend:
             self._add_log("后台检查失败，将自动重试。", "INTERNAL_ERROR")
             self._schedule_retry()
         finally:
+            self._last_tick = self._clock()
             self._operation.release()
+
+    def _network_settling(self) -> bool:
+        """Track route changes and resumes. Return True while recovery must wait."""
+        assert self._service is not None
+        now = self._clock()
+        route = self._route_source()
+        changed = self._last_route is not None and route != self._last_route
+        resumed = now - self._last_tick > RESUME_GAP_SECONDS
+        self._last_route = route
+        if changed:
+            self._service.network_changed()
+            self._next_refresh = now
+        if not route:
+            self._settle_until = None
+        elif self._settle_until is None and (changed or resumed):
+            # Later changes keep this deadline, so a burst cannot postpone recovery.
+            self._settle_until = now + NETWORK_SETTLE_SECONDS
+            get_logger().info(
+                "automatic_recovery settling trigger=%s", "network-change" if changed else "wake"
+            )
+        if self._settle_until is None:
+            return False
+        if now < self._settle_until:
+            return True
+        self._settle_until = None
+        self._next_refresh = now
+        self._schedule.allow_immediate_attempt()
+        return False
 
     def _schedule_retry(self) -> None:
         self._next_refresh = self._clock() + STATUS_REFRESH_SECONDS
@@ -641,10 +690,14 @@ class DesktopBackend:
             return
         if result["success"]:
             self._schedule.record_success()
+            self._last_recovery_code = None
         else:
             self._schedule.record_failure()
-            seconds = self._schedule.current_interval_seconds
-            self._add_log(f"后台自动检查未完成，约 {seconds} 秒后重试。", result["code"])
+            code = result["code"] or "INTERNAL_ERROR"
+            if code != self._last_recovery_code:
+                seconds = self._schedule.current_interval_seconds
+                self._add_log(f"后台自动检查未完成，每 {seconds} 秒检查一次。", result["code"])
+            self._last_recovery_code = code
         self._next_refresh = self._clock()
 
     def _execute(self, command: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -714,7 +767,7 @@ class DesktopBackend:
                     return action_result(False, "还没有可打开的日志。", "LOG_MISSING")
                 open_path_with_default_app(LOG_FILE)
             case "report":
-                report = create_diagnostic_report()
+                report = create_diagnostic_report(self.state()["version"])
                 open_path_with_default_app(report)
             case _:
                 return action_result(False, "操作参数无效。", "INVALID_REQUEST")

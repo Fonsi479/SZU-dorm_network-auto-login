@@ -43,6 +43,11 @@ const pending = new Map<number, {
 }>();
 let requestId = 0;
 bridge?.addEventListener("message", ({ data }) => {
+  // Sent when the window closes to the tray. Do not keep a half-typed password.
+  if (data?.event === "hidden") {
+    if (editor.open) closeEditor();
+    return;
+  }
   if (!data || !Number.isSafeInteger(data.id)) return;
   const entry = pending.get(data.id);
   if (!entry) return;
@@ -215,6 +220,7 @@ function render(next: DesktopState): void {
         item.onlineDeviceLimit == null ? String(item.onlineDeviceCount) : item.onlineDeviceCount + " / " + item.onlineDeviceLimit;
     }
   }
+  element("setup-hint").hidden = providerIds.some((provider) => next.providers[provider].account !== "未设置");
   setSwitch(element("startup"), next.startupEnabled);
   const logs = element("logs");
   const output = next.logs.join("\n") || "暂无运行记录";

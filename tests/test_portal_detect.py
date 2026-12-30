@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import socket
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
+
 from src.szu_netlogin.portal_detect import (
+    PARTIAL_EGRESS_REASON,
     GatewayProbe,
     InternetProbe,
     NetworkStatus,
@@ -13,6 +17,7 @@ from src.szu_netlogin.portal_detect import (
     classify_network_environment,
     check_gateway_reachable,
     check_internet,
+    current_route_source,
     probe_campus_egress_direct,
 )
 
@@ -96,6 +101,34 @@ class CampusInternetProbeTests(unittest.TestCase):
         build_session.assert_called_once_with("172.24.9.84", trust_env=False)
         self.assertEqual(probe_urls.call_args.kwargs["route"], "campus-direct")
         self.assertFalse(probe_urls.call_args.kwargs["log_details"])
+
+    @patch("src.szu_netlogin.portal_detect._build_session")
+    def test_direct_recovery_probe_separates_partial_from_failed_egress(self, build_session: Mock) -> None:
+        reachable = Mock(status_code=200, headers={}, text="<html>ok</html>")
+
+        def get(url, **_kwargs):
+            if "baidu" not in url or not self.baidu_reachable:
+                raise requests.Timeout("synthetic")
+            reachable.url = url
+            return reachable
+
+        build_session.return_value.get.side_effect = get
+        for self.baidu_reachable, partial in ((True, True), (False, False)):
+            with self.subTest(partial=partial):
+                result = probe_campus_egress_direct({}, "172.24.9.84", 3)
+                self.assertFalse(result.ok)
+                self.assertEqual(result.reason == PARTIAL_EGRESS_REASON, partial)
+
+    @patch("src.szu_netlogin.portal_detect.socket.socket")
+    def test_route_source_sends_nothing_and_is_empty_without_a_route(self, socket_factory: Mock) -> None:
+        probe = socket_factory.return_value.__enter__.return_value
+        probe.getsockname.return_value = ("172.24.9.84", 50000)
+        self.assertEqual(current_route_source(), "172.24.9.84")
+        socket_factory.assert_called_once_with(socket.AF_INET, socket.SOCK_DGRAM)
+        self.assertEqual([item[0] for item in probe.method_calls], ["connect", "getsockname"])
+
+        probe.connect.side_effect = OSError("no route")
+        self.assertEqual(current_route_source(), "")
 
     @patch("src.szu_netlogin.portal_detect._build_session")
     def test_direct_recovery_probe_rejects_unverified_source_without_socket(

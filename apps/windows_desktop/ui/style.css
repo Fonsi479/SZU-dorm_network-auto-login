@@ -156,7 +156,7 @@ footer span + span:not(:empty)::before { content: "·"; margin-right: 7px; }
 #logs:focus-visible { outline-offset: -3px; }
 .credential { gap: 6px; margin-top: 12px; overflow-wrap: anywhere; }
 .credential svg { width: 14px; height: 14px; }
-#notice, #connection-error { margin: 0 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); padding: 7px 10px; font-size: 13px; overflow-wrap: anywhere; }
+#notice, #connection-error, #setup-hint { margin: 0 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); padding: 7px 10px; font-size: 13px; overflow-wrap: anywhere; }
 #notice[data-error=true], #connection-error { background: var(--error-bg); border-color: var(--error-line); color: var(--error-ink); }
 dialog { width: min(380px, calc(100% - 32px)); max-height: calc(100% - 30px); overflow: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 22px; box-shadow: 0 18px 60px #0004; }
 dialog::backdrop { background: #12202a80; }

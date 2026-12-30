@@ -2,6 +2,8 @@
 #![cfg(windows)]
 
 mod document;
+mod instance;
+mod tray;
 mod window;
 
 use std::collections::VecDeque;
@@ -19,6 +21,8 @@ const MAX_HTML: usize = 2 * 1024 * 1024;
 const MAX_MESSAGE: usize = 128 * 1024;
 const MAX_PENDING: usize = 32;
 const WM_BRIDGE_RESPONSE: u32 = WM_APP + 1;
+const WM_REVEAL: u32 = WM_APP + 2;
+const WM_TRAY: u32 = WM_APP + 3;
 const INVALID_INPUT: i32 = 1;
 const ALREADY_RUNNING: i32 = 2;
 const WINDOW_ERROR: i32 = 3;
@@ -27,6 +31,7 @@ const SETUP_ERROR: i32 = 5;
 const STARTUP_TIMEOUT: i32 = 6;
 const RENDERER_ERROR: i32 = 7;
 const DISPATCH_ERROR: i32 = 8;
+const SHOWN_EXISTING: i32 = 9;
 
 struct Bridge {
     // Only the owning thread operates the window. Other threads can enqueue
@@ -83,6 +88,12 @@ fn mark_closing() {
     }
 }
 
+fn is_closing() -> bool {
+    ACTIVE
+        .lock()
+        .map_or(true, |state| state.as_ref().is_none_or(|b| b.closing))
+}
+
 fn drain_messages() -> VecDeque<Message> {
     ACTIVE
         .lock()
@@ -110,11 +121,15 @@ unsafe fn text<'a>(ptr: *const c_char, max: usize) -> Option<&'a str> {
 /// The text arguments must be readable NUL-terminated UTF-8 strings and stay
 /// alive for this call. The callback must be callable through the C ABI until
 /// this call returns. Its argument is borrowed only until the callback returns.
+///
+/// A non-zero `resident` keeps the process in the notification area when the user
+/// closes the window, and allows one such client per session.
 #[no_mangle]
 pub unsafe extern "C" fn szu_ui_run(
     html_utf8: *const c_char,
     profile_dir_utf8: *const c_char,
     callback: Option<Callback>,
+    resident: i32,
 ) -> i32 {
     let (Some(html), Some(profile), Some(callback)) = (
         unsafe { text(html_utf8, MAX_HTML) },
@@ -129,7 +144,7 @@ pub unsafe extern "C" fn szu_ui_run(
     let Some(_run) = ActiveRun::claim() else {
         return ALREADY_RUNNING;
     };
-    window::run(html.as_bytes(), profile, callback)
+    window::run(html.as_bytes(), profile, callback, resident != 0)
 }
 
 /// # Safety

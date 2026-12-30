@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.0.0-beta.3 - 2026-12-30
+
+Checked offline with synthetic fixtures only. Campus behaviour is `PENDING_CAMPUS_VALIDATION`.
+
+### First use
+
+- Both packages include Chinese setup instructions: `README-CN.txt` on Windows and `使用说明.txt` on macOS.
+- macOS opens its settings window on first launch, with the account and password at the top. Opening the app again while it runs also shows this window.
+- Windows shows the setup steps until an account is entered. If WebView2 is missing, the client offers to open Microsoft's download page.
+- The full version, such as `2.0.0-beta.3`, now appears in both clients and in diagnostic reports.
+
+### Windows
+
+- A Dorm session is left alone when only one of the two test sites answers. Earlier builds treated this as an outage. They could log in again over a working session, or stretch the next check to as long as 15 minutes.
+- Automatic checks now repeat every 30 seconds after any result. The shared core still applies the login cooldown and failure backoff. A verified online check clears earlier failures, so a later drop is not delayed by old ones.
+- Closing the window now keeps the client in the notification area, so automatic recovery continues. Choose **退出程序** from the icon's menu to stop it. Opening the program again shows the running window instead of starting a second client.
+- If the page process crashes while the window is hidden, recovery keeps running and the window is rebuilt when it is next opened.
+- After a network change or a resume from sleep, the client waits 10 seconds for the connection to settle, then checks at once.
+- If the login response is lost to a timeout or a 5xx error, the client re-reads the portal session before reporting a failure.
+
+### macOS
+
+- The 10-second wait before automatic login can now restart once if the Mac was off campus when it began. Previously it could end before the network was ready, and the failed login started a backoff.
+- The standalone app also reacts when the Mac moves between networks without going offline, such as from Ethernet to Wi-Fi. It previously waited for the next timed check.
+
 ## 2.0.0-beta.2 - 2026-12-21
 
 ### Dorm login and recovery
